@@ -8,6 +8,14 @@ edition = "2021"
 # (needs cmake + a C toolchain to build).  bundled-sqlite: builds SQLite into
 # the binary, no system libsqlite3 needed.
 matrix-sdk = { version = "0.19", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
+# The daemon's own reqwest client (see `build_http_client' in daemon.rs):
+# a compiled-in root store instead of the platform verifier, which needs
+# an Android JVM init call a standalone daemon cannot do.  These names the
+# crates; the provider (aws-lc-rs) and the transport features arrive
+# through matrix-sdk's reqwest (feature unification).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+webpki-roots = "1.0"
+reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

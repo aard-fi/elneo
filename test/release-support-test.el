@@ -44,6 +44,11 @@
                   (system-configuration "x86_64-w64-mingw32"))
               (elneo-release--platform))
             '("windows" . "x86_64"))
+  (mx-check "android arm64"
+            (let ((system-type 'android)
+                  (system-configuration "aarch64-unknown-linux-android"))
+              (elneo-release--platform))
+            '("android" . "arm64"))
   (mx-check "unbuilt architecture gets no platform"
             (let ((system-type 'gnu/linux)
                   (system-configuration "riscv64-unknown-linux-gnu"))

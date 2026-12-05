@@ -471,14 +471,15 @@ machine has no binary.")
 
 (defun elneo-release--platform ()
   "The release platform (OS . ARCH) of this machine, or nil.
-OS is \"linux\", \"macos\" or \"windows\", ARCH is \"x86_64\"
-or \"arm64\" — the CI release asset vocabulary
+OS is \"linux\", \"macos\", \"windows\" or \"android\", ARCH is
+\"x86_64\" or \"arm64\" — the CI release asset vocabulary
 (`elneo-server-OS-ARCH').  nil means no built binary matches this
 combination; the user keeps building or installing their own way,
 exactly as before the offer existed."
   (let ((os (pcase system-type
               ('darwin "macos")
               ('gnu/linux "linux")
+              ('android "android")
               ((or 'windows-nt 'ms-dos 'cygwin) "windows")
               (_ nil)))
         (arch (elneo-release--arch)))

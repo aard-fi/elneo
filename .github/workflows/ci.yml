@@ -33,6 +33,10 @@ jobs:
             arch: arm64
             runner: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+          - os: android
+            arch: arm64
+            runner: ubuntu-latest
+            target: aarch64-linux-android
           - os: windows
             arch: x86_64
             runner: windows-latest
@@ -54,6 +58,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Install Android NDK
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          curl -sL https://dl.google.com/android/repository/android-ndk-r27d-linux.zip \
+            -o "$RUNNER_TEMP/ndk.zip"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP/ndk"
+          NDK_BIN="$RUNNER_TEMP/ndk/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # The linker for rustc, and the C/C++ compilers the C deps'
+          # build scripts (cc-rs) pick up — cc-rs's default guess,
+          # `aarch64-linux-android-clang', does not exist in the NDK:
+          # its wrappers carry the API level.
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          # The NDK ships only the LLVM tools, so the archiver guesses
+          # (`aarch64-linux-android-ar') do not exist either.
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB_aarch64_linux_android=$NDK_BIN/llvm-ranlib" >> "$GITHUB_ENV"
 
       - name: Install Native Build Dependencies (Linux)
         if: matrix.os == 'linux'
@@ -120,7 +143,7 @@ jobs:
           name: elneo-server-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
 
-  # Tagged v* refs get the five built binaries published as a GitHub
+  # Tagged v* refs get the six built binaries published as a GitHub
   # release, alongside SHA256SUMS — the checksum file elneo looks up when
   # it offers to fetch a matching server (see lisp/elneo-server.el).
   publish:
