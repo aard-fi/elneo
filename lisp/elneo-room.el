@@ -5191,37 +5191,40 @@ still unfilled, so opening a room right after
 failure as a notice instead of just staying empty."
   (elneo--debug-log "Matrix [%s] history: %s" elneo-room--profile
                     (elneo-server--error-string event))
+  ;; A jump the failing page served ends here.
   (setq elneo-room--loading-older nil)
+  (elneo-room--jump-stop)
   (if elneo-room--backfilled
       ;; The page in flight was an older page; live content is on
-      ;; display, so only the echo area mentions the failure.  A jump
-      ;; it was searching for ends here, or the next page loaded for
-      ;; any reason would resume it.
-      (progn
-        (elneo-room--jump-stop)
-        (message "Matrix [%s] history page failed: %s" elneo-room--profile
-                 (elneo-server--error-string event)))
+      ;; display, so only the echo area mentions the failure.
+      (message "Matrix [%s] history page failed: %s" elneo-room--profile
+               (elneo-server--error-string event))
     (elneo-room--set-notice
      (format "History failed: %s — C-c C-r refetches"
              (elneo-server--error-string event)))
-    (when (< elneo-room--history-retries elneo-room-history-retries-max)
-      (setq elneo-room--history-retries (1+ elneo-room--history-retries))
-      ;; Spaced to outlast a daemon's start-up: doubling from 2s,
-      ;; capped at 30s, and dropped on the floor once history has
-      ;; landed (the guard in the closure).
-      (let* ((buf (current-buffer))
-             (delay (min 30 (* 2 elneo-room--history-retries)))
-             (profile elneo-room--profile))
-        (run-with-timer
-         delay nil
-         (lambda ()
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (when (and (not elneo-room--backfilled)
-                          (< elneo-room--history-retries
-                             elneo-room-history-retries-max)
-                          (elneo-server-live-p profile))
-                 (elneo-room--backfill 50))))))))))
+    (if (< elneo-room--history-retries elneo-room-history-retries-max)
+        (progn
+          (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+          ;; Spaced to outlast a daemon's start-up: doubling from 2s,
+          ;; capped at 30s, and dropped on the floor once history has
+          ;; landed (the guard in the closure).
+          (let* ((buf (current-buffer))
+                 (delay (min 30 (* 2 elneo-room--history-retries)))
+                 (profile elneo-room--profile))
+            (run-with-timer
+             delay nil
+             (lambda ()
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (when (and (not elneo-room--backfilled)
+                              (< elneo-room--history-retries
+                                 elneo-room-history-retries-max)
+                              (elneo-server-live-p profile))
+                     (elneo-room--backfill 50))))))))
+      ;; The retries ran out: cancel the pending alert jump before a
+      ;; later refill fires it as a point move.
+      (setq elneo-room--pending-jump-event-id nil)
+      (message "Matrix: the room's history did not arrive — the message jump is cancelled; C-c C-r refetches"))))
 
 (defun elneo-room--set-notice (text)
   "Show the failure notice TEXT in this room buffer.

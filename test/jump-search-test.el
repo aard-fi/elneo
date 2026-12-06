@@ -103,6 +103,58 @@
                     (elneo-room--event-id-enclosing (point)))
                   nil)
 
+        ;; --- a failure ends a pending jump in an unfilled buffer too ---
+        (mx-room)
+        (setq said nil)
+        (with-current-buffer buf
+          (setq elneo-room--backfilled nil
+                elneo-room--jump-target "$parent")
+          (cl-letf (((symbol-function 'elneo-room--set-notice)
+                     (lambda (text) (setq elneo-room--notice text))))
+            (mx-quietly
+             (elneo-room--history-failed
+              (list (cons '@ok nil) (cons '@error "boom"))))
+            (mx-check "an unfilled buffer's failed page ends the jump too"
+                      elneo-room--jump-target nil)))
+
+        ;; --- exhausted retries cancel a pending alert jump ---
+        (mx-room)
+        (setq said nil)
+        (with-current-buffer buf
+          (setq elneo-room--backfilled nil
+                elneo-room--history-retries elneo-room-history-retries-max
+                elneo-room--pending-jump-event-id "$parent")
+          (let ((timers nil))
+            (cl-letf (((symbol-function 'elneo-room--set-notice)
+                       (lambda (text) (setq elneo-room--notice text)))
+                      ((symbol-function 'run-with-timer)
+                       (lambda (&rest _) (push 'armed timers))))
+              (mx-quietly
+               (elneo-room--history-failed
+                (list (cons '@ok nil) (cons '@error "boom")))))
+            (mx-check "exhausted retries drop the pending jump"
+                      elneo-room--pending-jump-event-id nil)
+            (mx-check "exhausted retries say so"
+                      (car said)
+                      "Matrix: the room's history did not arrive — the message jump is cancelled; C-c C-r refetches")
+            (mx-check "exhausted retries arm no timer" timers nil)))
+
+        ;; --- the retries still live: the failure arms the next one ---
+        (mx-room)
+        (setq said nil)
+        (with-current-buffer buf
+          (setq elneo-room--backfilled nil
+                elneo-room--history-retries 0)
+          (let ((timers nil))
+            (cl-letf (((symbol-function 'elneo-room--set-notice)
+                       (lambda (text) (setq elneo-room--notice text)))
+                      ((symbol-function 'run-with-timer)
+                       (lambda (&rest _) (push 'armed timers))))
+              (mx-quietly
+               (elneo-room--history-failed
+                (list (cons '@ok nil) (cons '@error "boom")))))
+            (mx-check "a live retry cycle arms the next timer" timers '(armed))))
+
         ;; --- a thread view's failed page ends its search too ---
         (let ((thread
                (cl-letf (((symbol-function 'elneo-room-thread-messages) #'ignore)
