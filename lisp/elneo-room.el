@@ -5280,11 +5280,7 @@ without room_id, routed to the requesting view by
         (with-current-buffer buffer
           (if first-page
               (elneo-room--render-first-page entries end window)
-            (progn
-              (elneo-room--prepend-older-page entries end window)
-              ;; A jump-in-progress re-checks after every older page.
-              (when elneo-room--jump-target
-                (elneo-room--jump-drive)))))))))
+            (elneo-room--prepend-older-page entries end window)))))))
 
 (defun elneo-room--render-first-page (entries end window)
   "Full re-render: header, ENTRIES, then the input area.
@@ -5451,7 +5447,11 @@ keeps the view and point where they were (auto-load, reply jumps),
     ;; The older page may contain own messages already covered by a
     ;; known receipt: re-run the read-marks pass over the grown history.
     (elneo-room--apply-read-marks)
-    (elneo-room--fetch-media-in-window window)))
+    (elneo-room--fetch-media-in-window window)
+    ;; A jump in progress re-checks after every older page. Adding it here
+    ;; prevents duplication.
+    (when elneo-room--jump-target
+      (elneo-room--jump-drive))))
 
 (defun elneo-room--message-from-entry (entry)
   "Convert a daemon MessageEntry alist to a message plist."
