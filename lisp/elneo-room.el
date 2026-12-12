@@ -793,9 +793,10 @@ Rate-limits the auto-load triggered at the top of the buffer.")
 
 (defvar-local elneo-room--older-mode nil
   "Buffer-local: how the next older page should land.
-`anchor' keeps the first visible message stable (auto-load from
-wheel-up); `scroll' moves the view up into the fresh page (PageUp,
-M-<).  Consumed by `elneo-room--on-history'.")
+`anchor' keeps the view and point where they were (auto-load,
+reply jumps); `scroll' moves the view and point up a screen into
+the fresh page (PageUp, M-<).  Consumed by
+`elneo-room--on-history'.")
 
 (defvar-local elneo-room--keys-timer nil
   "Buffer-local: debounce timer for the room-keys re-backfill.")
@@ -833,7 +834,8 @@ newest version always renders in place.  `=' pops them up.")
 (defvar-local elneo-room--jump-origin nil
   "Buffer-local: marker where the latest jump was asked for.
 The landing pushes it on the mark ring, wherever point has moved
-while older pages were searched.")
+while older pages were searched.  Freed when the jump lands or is
+given up; a consumed jump leaves nothing for a later `C-x C-x'.")
 
 (defvar-local elneo-room--pending-jump-event-id nil
   "Buffer-local: event id to jump to once the first history page
@@ -5389,41 +5391,55 @@ keeps the view and point where they were (auto-load, reply jumps),
          (window-points
           (mapcar (lambda (win)
                     (cons win (copy-marker (window-point win) t)))
-                  (get-buffer-window-list nil nil t))))
-    (let ((inhibit-read-only t))
-      (save-excursion
-        ;; The room's history begins at the very top; a thread view's
-        ;; begins below the pinned root (`elneo-room--prepend-point',
-        ;; a marker so re-renders and erases keep it honest).
-        (goto-char (or (and (markerp elneo-room--prepend-point)
-                            (marker-buffer elneo-room--prepend-point)
-                            (marker-position elneo-room--prepend-point))
-                       (point-min)))
-        ;; Per-message separators: each prepended message compares its
-        ;; day with the message above it — the previous prepended
-        ;; message, or nothing for the very first (point-min).
-        (dolist (msg entries)
-          (elneo-room--append-messages (list msg)))
-        ;; The seam below the prepended page: the last prepended
-        ;; message is inserted ABOVE the old first line, so no
-        ;; per-message check ever compares those two — a day flip
-        ;; exactly at the seam (older page ends 23:59, rendered page
-        ;; starts 00:05) rendered no separator at all.  The ts
-        ;; ABOVE point is the last prepended message (its trailing
-        ;; newline carries it); the ts BELOW is the first
-        ;; already-rendered message's, skipping any separator or
-        ;; reply quote-line gap in between.
-        (when entries
-          (let ((above (get-text-property (1- (point)) 'elneo-room-ts))
-                (below (or (get-text-property (point) 'elneo-room-ts)
-                           (get-text-property
-                            (next-single-property-change
-                             (point) 'elneo-room-ts nil (point-max))
-                            'elneo-room-ts))))
-            (when (and above below
-                       (not (equal (elneo-room--day above)
-                                   (elneo-room--day below))))
-              (elneo-room--insert-day-separator below))))))
+                  (get-buffer-window-list nil nil t)))
+         (markers (delq nil (append (mapcar #'cdr window-points)
+                                    (list start-marker point-marker)))))
+    ;; The markers are consumed as the page lands.  A render error mid
+    ;; page leaves them set: free them there, or the auto-load's retry
+    ;; accumulates one per showing window per fetch.  (The restore
+    ;; phase below runs after the fetch; its failure cannot retry and
+    ;; leaks nothing.)
+    (let ((free-markers (lambda () (dolist (marker markers)
+                                     (set-marker marker nil))))
+          (inhibit-read-only t))
+      (condition-case err
+          (save-excursion
+            ;; The room's history begins at the very top; a thread view's
+            ;; begins below the pinned root (`elneo-room--prepend-point',
+            ;; a marker so re-renders and erases keep it honest).
+            (goto-char (or (and (markerp elneo-room--prepend-point)
+				(marker-buffer elneo-room--prepend-point)
+				(marker-position elneo-room--prepend-point))
+			   (point-min)))
+            ;; Per-message separators: each prepended message compares its
+            ;; day with the message above it — the previous prepended
+            ;; message, or nothing for the very first (point-min).
+            (dolist (msg entries)
+              (elneo-room--append-messages (list msg)))
+            ;; The seam below the prepended page: the last prepended
+            ;; message is inserted ABOVE the old first line, so no
+            ;; per-message check ever compares those two — a day flip
+            ;; exactly at the seam (older page ends 23:59, rendered page
+            ;; starts 00:05) rendered no separator at all.  The ts
+            ;; ABOVE point is the last prepended message (its trailing
+            ;; newline carries it); the ts BELOW is the first
+            ;; already-rendered message's, skipping any separator or
+            ;; reply quote-line gap in between.
+            (when entries
+              (let ((above (get-text-property (1- (point)) 'elneo-room-ts))
+                    (below (or (get-text-property (point) 'elneo-room-ts)
+                               (get-text-property
+				(next-single-property-change
+				 (point) 'elneo-room-ts nil (point-max))
+				'elneo-room-ts))))
+		(when (and above below
+			   (not (equal (elneo-room--day above)
+                                       (elneo-room--day below))))
+		  (elneo-room--insert-day-separator below)))))
+        ;; A render failure must not strand the markers; rethrow for
+        ;; the caller's own handling.
+        (error (funcall free-markers)
+               (signal (car err) (cdr err)))))
     (setq elneo-room--end-token end)
     (goto-char point-marker)
     (pcase-dolist (`(,win . ,marker) window-points)
@@ -7208,12 +7224,19 @@ buffer the render resolved once for all sections."
 
 ;;; Jump to a reply's parent
 
+(defun elneo-room--drop-jump-origin ()
+  "Free the origin marker of a consumed or abandoned jump."
+  (when (markerp elneo-room--jump-origin)
+    (set-marker elneo-room--jump-origin nil))
+  (setq elneo-room--jump-origin nil))
+
 (defun elneo-room--jump-land (pos)
   "Land a jump at POS: mark where it was asked for, move point there."
   (push-mark (or (and (markerp elneo-room--jump-origin)
                       (marker-position elneo-room--jump-origin))
                  (point))
              t)
+  (elneo-room--drop-jump-origin)
   (if-let* ((win (get-buffer-window (current-buffer) t)))
       (with-selected-window win
         (goto-char pos)
@@ -7230,6 +7253,7 @@ auto-pagination runs until it lands or history is exhausted."
     (cond
      (pos (elneo-room--jump-land pos))
      ((null elneo-room--end-token)
+      (elneo-room--drop-jump-origin)
       (message "Matrix: referenced message not in loaded history"))
      (t
       (setq elneo-room--jump-target target-id
@@ -7252,8 +7276,8 @@ bounds it."
     (setq elneo-room--jump-pages (1+ elneo-room--jump-pages))
     (cond
      (pos
-      (elneo-room--jump-stop)
-      (elneo-room--jump-land pos))
+      (elneo-room--jump-land pos)
+      (elneo-room--jump-stop))
      ((or (null elneo-room--end-token)
           (>= elneo-room--jump-pages elneo-room-jump-page-limit))
       (elneo-room--jump-stop)
@@ -7264,7 +7288,8 @@ bounds it."
 (defun elneo-room--jump-stop ()
   "End a pending jump."
   (setq elneo-room--jump-target nil
-        elneo-room--jump-pages 0))
+        elneo-room--jump-pages 0)
+  (elneo-room--drop-jump-origin))
 
 (defun elneo-room-jump-to-event (profile room-id event-id &optional stay-put)
   "Open PROFILE's ROOM-ID and put point on EVENT-ID.
