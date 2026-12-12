@@ -156,6 +156,50 @@
                 (get-text-property shown 'shr-url)
                 "https://shown.example/p")))
 
+  ;; --- the same rendered region: user anchors wear the pill face ---
+  ;; (a mention is an anchor to its own matrix.to user URL; plain URLs
+  ;; and room links stay link-faced)
+
+  (with-temp-buffer
+    (insert (propertize "Alice" 'shr-url "https://matrix.to/#/@a:hs")
+            " "
+            (propertize "@room" 'shr-url "https://matrix.to/#/@room")
+            " "
+            (propertize "%40b:hs" 'shr-url "https://matrix.to/#/%40b:hs")
+            " "
+            (propertize "the room" 'shr-url "https://matrix.to/#/!room:hs")
+            " "
+            (propertize "site" 'shr-url "https://site.example/"))
+    (elneo-room--pillify-rich (point-min) (point-max))
+    (let* ((s (buffer-string))
+           (at (string-search "Alice" s))
+           (room (string-search "@room" s))
+           (esc (string-search "%40b:hs" s))
+           (rl (1+ (string-search "the room" s)))
+           (st (1+ (string-search "site" s))))
+      (mx-check "pill face: a user anchor wears it"
+                (get-text-property at 'face s)
+                'elneo-room-mention-pill-face)
+      (mx-check "pill face: the @room anchor too"
+                (get-text-property room 'face s)
+                'elneo-room-mention-pill-face)
+      (mx-check "pill face: a percent-encoded user id as well"
+                (get-text-property esc 'face s)
+                'elneo-room-mention-pill-face)
+      (mx-check "pill face: a room link stays plain"
+                (get-text-property rl 'face s) nil)
+      (mx-check "pill face: a plain URL stays plain"
+                (get-text-property st 'face s) nil)))
+
+  ;; Shr anchors carry a face already; the pill face leads it.
+  (with-temp-buffer
+    (insert (propertize "Alice" 'face 'elneo-room-url-face
+                        'shr-url "https://matrix.to/#/@a:hs"))
+    (elneo-room--pillify-rich (point-min) (point-max))
+    (mx-check "pill face: it leads an anchor's existing face"
+              (get-text-property (point-min) 'face)
+              '(elneo-room-mention-pill-face elneo-room-url-face)))
+
   ;; End to end, the reported shape: two pills, text, one bare URL —
   ;; rendered through the real rich path (shr), the trailing URL ends
   ;; up clickable like its plain-body siblings.

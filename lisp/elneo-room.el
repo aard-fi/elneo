@@ -69,6 +69,17 @@
   "Face for bare http(s) links recognized in message text."
   :group 'elneo-room)
 
+(defface elneo-room-mention-pill-face
+  '((((class color) (background light))
+     (:background "#c9d9f2" :foreground "#173a6b" :underline nil))
+    (((class color) (background dark))
+     (:background "#2e4a73" :foreground "#d9e6ff" :underline nil)))
+  "Face for user-mention pills in rich bodies.
+The mention arrives as an anchor to its own matrix.to user URL;
+this face is what tells it apart from any other link, on the
+solid-pill convention of the clients we interoperate with."
+  :group 'elneo-room)
+
 (defface elneo-room-sender
   '((t :weight bold))
   "Face for message senders."
@@ -1928,6 +1939,9 @@ so `elneo-room--replace-message' can delete a multi-line body
     ;; body renders plain — linkify the region it missed (shr links
     ;; only its anchors, and this pass skips exactly those).
     (elneo-room--linkify-rich start (point))
+    ;; A user anchor is a mention: the pill face on its display text
+    ;; (shr styles it as any other link).
+    (elneo-room--pillify-rich start (point))
     (put-text-property start (point) 'elneo-room-rich-block event-id)
     (setq finish (copy-marker (point)))
     (save-excursion
@@ -2175,6 +2189,34 @@ already links."
                    'mouse-face 'highlight
                    'keymap elneo-room--url-keymap
                    'help-echo "mouse-1: open in browser, w: copy"))))))))
+
+(defun elneo-room--pillify-rich (start end)
+  "Give END-bounded rich region's user anchors the pill face.
+An Element mention is an anchor to its own matrix.to user URL, and
+shr renders its display text as any other link — the face is what
+tells it apart.  The @room mention rides the same anchor shape."
+  (save-excursion
+    (goto-char start)
+    (while (< (point) end)
+      (let* ((val (get-text-property (point) 'shr-url))
+             (next (or (next-single-property-change
+                        (point) 'shr-url nil end)
+                       end)))
+        (when (and (stringp val)
+                   (string-prefix-p "https://matrix.to/#/" val)
+                   (string-prefix-p
+                    "@" (elneo-room--url-unescape
+                         (substring val (length "https://matrix.to/#/")))))
+          (let ((face (get-text-property (point) 'face)))
+            ;; The pill face leads the merge: first face wins per
+            ;; attribute, so its look is guaranteed; attributes it
+            ;; leaves unspecified (underline) fall through to the
+            ;; anchor's own.
+            (put-text-property (point) next 'face
+                               (if face
+                                   (list 'elneo-room-mention-pill-face face)
+                                 'elneo-room-mention-pill-face))))
+        (goto-char next)))))
 
 (defun elneo-room--link-prop-near-point (prop)
   "Value of text property PROP at point, or one char back.
