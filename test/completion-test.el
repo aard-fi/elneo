@@ -343,6 +343,37 @@ after ROOM-MENTION and is ignored."
             (elneo-room--mention-pill-html "plain" nil nil)
             "plain")
 
+  ;; --- the send path: a markup-free draft still pillifies ---
+
+  (mx-check "send-formatted: a bare mention pillifies on the escape"
+            (elneo-room--send-formatted
+             "hi Alice" '(:ids ("@a:hs") :pairs (("Alice" . "@a:hs")))
+             nil)
+            "hi <a href=\"https://matrix.to/#/@a:hs\">Alice</a>")
+
+  (mx-check "send-formatted: no mentions ships plain"
+            (elneo-room--send-formatted "hello" '(:ids nil :room nil :pairs nil)
+                                        nil)
+            nil)
+
+  (mx-check "send-formatted: existing markup keeps its pills"
+            (elneo-room--send-formatted
+             "hi Alice" '(:pairs (("Alice" . "@a:hs")))
+             "hi <em>Alice</em>")
+            "hi <em><a href=\"https://matrix.to/#/@a:hs\">Alice</a></em>")
+
+  (mx-check "send-formatted: fallback lines become <br/>"
+            (elneo-room--send-formatted
+             "hi\nAlice" '(:pairs (("Alice" . "@a:hs"))) nil)
+            "hi<br/><a href=\"https://matrix.to/#/@a:hs\">Alice</a>")
+
+  (mx-check "send-formatted: a bridged room stays plain despite mentions"
+            (cl-letf (((symbol-function 'elneo-room--rich-send-p)
+                       (lambda (&optional _) nil)))
+              (elneo-room--send-formatted
+               "hi Alice" '(:pairs (("Alice" . "@a:hs"))) nil))
+            nil)
+
   ;; --- the send: mentions ride `elneo-send-message' ---
 
   (let ((buf (mx-room-setup)))

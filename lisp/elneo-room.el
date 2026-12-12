@@ -3914,6 +3914,28 @@ of nils sends no block."
                t)))
     (list :ids (mapcar #'cdr pairs) :room room :pairs pairs)))
 
+(defun elneo-room--send-formatted (body m formatted)
+  "The formatted body a send carries: FORMATTED pillified, or the
+markup-free draft's mention pills on the escaped draft.
+Anchors are what other clients render as the mention — every
+client sends them beside the plain body, whatever else the draft
+carries — so a draft without markup still pills its mentions.
+Mentions already failed the occurrence filter in M (`:pairs',
+`:room'); a bridged room keeps its plain-only send."
+  (or (and formatted
+           (elneo-room--mention-pill-html formatted
+                                          (plist-get m :pairs)
+                                          (plist-get m :room)))
+      (and (elneo-room--rich-send-p)
+           (or (plist-get m :pairs) (plist-get m :room))
+           ;; HTML collapses raw newlines; the fallback carries no
+           ;; code blocks to skip, so its lines become <br/>.
+           (elneo-room--mention-pill-html
+            (string-replace "\n" "<br/>"
+                            (elneo-room--html-escape
+                             (substring-no-properties body)))
+            (plist-get m :pairs) (plist-get m :room)))))
+
 (defun elneo-room--mention-pill-html (html pairs room)
   "Pillify the surviving mentions in the formatted body HTML.
 PAIRS carries the (DISPLAY . USER-ID) conses
@@ -4268,13 +4290,9 @@ and a failed ack restores the text to the draft."
       ;; The wire body and the optimistic echo carry plain text only —
       ;; the faces live on in FORMATTED, never in the fallback.
       (setq body (substring-no-properties body))
-      ;; The mention pills ride the formatted body: the matrix.to
-      ;; anchors are what other clients render as the mention; the
-      ;; `m.mentions' block only alerts.  The plain-fallback path
-      ;; stays plain — no formatted body, no pill.
-      (when formatted
-        (setq formatted (elneo-room--mention-pill-html
-                         formatted (plist-get m :pairs) (plist-get m :room))))
+      ;; The formatted body — mentions pill even on a markup-free
+      ;; draft: the anchors are what other clients render.
+      (setq formatted (elneo-room--send-formatted body m formatted))
       ;; The send first: it may signal from a dead daemon
       ;; (`elneo-server--send') and must then leave the reply/edit
       ;; markers (and their separator line) intact and the draft
