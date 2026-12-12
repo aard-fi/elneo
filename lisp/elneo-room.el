@@ -1560,16 +1560,13 @@ deletes exactly one).  Everything else — including anything the
 (defun elneo-room--reaction-image-glyph (mxc)
   "An image object for reaction-image MXC, or nil when it shows nothing.
 The sticker (the file the cache holds) renders through
-`elneo--image-for-display' so a format this Emacs cannot decode
-still shows, kept to at most two text lines tall."
+`elneo-room--media-display-image' so a format this Emacs cannot
+decode still shows, kept to at most two text lines tall."
   (and mxc
-       (when-let* ((file (elneo-client--reaction-file mxc))
-                   (display (elneo--image-for-display file)))
-         (condition-case nil
-             (create-image display nil nil :ascent 100
-                           :max-height (* 2 (default-font-height))
-                           :max-width (* 8 (default-font-width)))
-           (error nil)))))
+       (when-let* ((file (elneo-client--reaction-file mxc)))
+         (elneo-room--media-display-image file
+                                          (* 8 (default-font-width))
+                                          (* 2 (default-font-height))))))
 
 (defun elneo-room--reaction-image-cell (mxc)
   "The cell of the image reaction with MXC: the sticker, or its tag.
@@ -7759,6 +7756,31 @@ with the message, not orphaned under the fresh render."
                (elneo-room--linkify-string caption)))
       'elneo-room-event-id event-id))))
 
+(defun elneo-room--media-display-image (file max-width max-height)
+  "The image object for FILE bounded by MAX-WIDTH/MAX-HEIGHT, or nil.
+nil means undisplayable — no conversion found, or `create-image'
+failed; the error surfaces before the caller deletes anything."
+  (let ((display (elneo--image-for-display file)))
+    (condition-case nil
+        (when display
+          (create-image display nil nil :ascent 100
+                        :max-width max-width :max-height max-height))
+      (error nil))))
+
+(defun elneo-room--degrade-props (media name event-id)
+  "Property list for the dim tag standing in for undisplayable media.
+`o'/RET stay on the original, the scanner does not re-fetch it,
+and it is read-only like the displayed image's alt text.  EVENT-ID
+for tags standing in for the image inline; a whole-line tag gets
+its ids from the line stamps."
+  `(face shadow
+         elneo-room-media ,(when media t)
+         elneo-room-media-data ,media
+         elneo-room-media-name ,name
+         read-only t
+         ,@(when event-id
+             (list 'elneo-room-event-id event-id))))
+
 (defun elneo-room--put-rich-image (beg end file)
   "Replace the rich-body image placeholder BEG..END with FILE's image.
 The message's base id (the placeholder's
@@ -7790,14 +7812,8 @@ land on the last line for the reaction and remove paths."
          (height (get-text-property beg 'elneo-room-media-height))
          ;; The image exists before the delete: a create failure must
          ;; not strand a deleted placeholder.
-         (display (elneo--image-for-display file))
-         (img (condition-case nil
-                  (when display
-                    (create-image display nil nil :ascent 100
-                                  :max-height (or height
-                                                  (* 2 (default-font-height)))
-                                  :max-width 320))
-                (error nil)))
+         (img (elneo-room--media-display-image
+               file 320 (or height (* 2 (default-font-height)))))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)
@@ -7851,11 +7867,8 @@ land on the last line for the reaction and remove paths."
                          'read-only t))
           ;; No display: the span is gone, a dim tag keeps the media
           ;; findable.
-          (insert (propertize "[image]"
-                              'face 'shadow
-                              'elneo-room-media (when media t)
-                              'elneo-room-media-data media
-                              'elneo-room-media-name name)))
+          (insert (apply #'propertize "[image]"
+                         (elneo-room--degrade-props media name nil))))
         ;; Line stamps: the whole run is the image line, so a sibling
         ;; probe (or `o'/`s' at any position of it) sees the facts.
         (put-text-property line-beg (point)
@@ -7903,15 +7916,7 @@ block."
          ;; FILE has no reliable extension (thumbs are cached
          ;; extensionless), so display type comes from content —
          ;; with a conversion when this Emacs cannot display it.
-         (display (elneo--image-for-display file))
-         ;; An error from create-image (a corrupt file, say) counts
-         ;; as undisplayable here, before anything is deleted — the
-         ;; caller's error handler never faces a deleted placeholder.
-         (img (condition-case nil
-                  (when display
-                    (create-image display nil nil :ascent 100
-                                  :max-width 320 :max-height 240))
-                (error nil)))
+         (img (elneo-room--media-display-image file 320 240))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)
@@ -7930,14 +7935,10 @@ block."
             (insert " ")
             (elneo-room--insert-media-caption caption event-id))
         (let ((kind (if video "video" "image")))
-          (insert (propertize
-                   (if name (format "[%s: %s]" kind name)
-                     (format "[%s]" kind))
-                   'face 'shadow
-                   'elneo-room-media (when media t)
-                   'elneo-room-media-data media
-                   'elneo-room-media-name name
-                   'elneo-room-event-id event-id))
+          (insert (apply #'propertize
+                         (if name (format "[%s: %s]" kind name)
+                           (format "[%s]" kind))
+                         (elneo-room--degrade-props media name event-id)))
           (elneo-room--insert-media-caption caption event-id))))))
 
 ;;; Downloaded files
