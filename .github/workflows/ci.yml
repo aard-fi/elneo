@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+# Read-only except the release job, which writes its own scope.
+permissions:
+  contents: read
+
 jobs:
   elisp:
     runs-on: ubuntu-26.04
