@@ -85,6 +85,28 @@ current state."
                  (const :tag "Always start as the rail" rail))
   :group 'elneo-ui)
 
+(defcustom elneo-room-bar-auto-expand nil
+  "Non-nil: the bar expands while its own window is selected.
+Switch into the bar (\\[other-window]) and it widens so the room
+list is readable; switch back to a room and it folds to the rail,
+handing the columns to the room — on a touch screen the wide bar
+eats half the frame and the fold handle is a fiddly target.  A
+manual `w' still works; the next window switch sets the shape
+again.  The shape is shared across frames, so the frame you
+switch windows in decides what every frame shows."
+  :type 'boolean
+  :group 'elneo-ui)
+
+(defvar elneo-room-bar--selection-hook-installed nil
+  "Non-nil once the window-selection handler sits on `post-command-hook'.
+The bar buffer is recreated freely; the handler is global, so it
+is installed once per session, not per buffer.")
+
+(defvar elneo-room-bar--last-selected-window nil
+  "The selected window the last time the handler looked.
+Only a switch to another window re-shapes the bar, so a manual `w'
+in the bar is not undone by the next command.")
+
 (defvar elneo-room-bar-sort 'activity
   "Current sort: `activity' (newest first), `alpha', or `unread'.")
 
@@ -510,15 +532,62 @@ window; the next `elneo-room-bar-show' on its frame fixes it."
     (setq elneo-room-bar--state
           (or state (if (eq elneo-room-bar--state 'rail) 'wide 'rail))))
   (dolist (frame (visible-frame-list))
-    (let ((window (elneo-room-bar--window-in-frame frame)))
+    (let* ((window (elneo-room-bar--window-in-frame frame))
+           (selected (and window (eq window (selected-window)))))
       (when window
         (delete-window window)
-        (elneo-room-bar--display-buffer frame))))
+        (let ((new (elneo-room-bar--display-buffer frame)))
+          ;; Deleting the selected window hands the selection to a
+          ;; neighbour; keep the user in the bar through the redisplay.
+          (when selected
+            (select-window new))))))
   (elneo-room-bar-refresh-full)
   (message "Matrix: room bar %s"
            (if (with-current-buffer elneo-room-bar--buffer
                  (eq elneo-room-bar--state 'rail))
                "folded to the rail" "expanded")))
+
+(defun elneo-room-bar--set-shape (shape)
+  "Move the bar to SHAPE unless it already sits there.
+Repeats are ignored: every shape change re-displays the bar
+windows, and selection events arrive more than once per switch."
+  (when (buffer-live-p elneo-room-bar--buffer)
+    (unless (eq shape
+                (with-current-buffer elneo-room-bar--buffer
+                  elneo-room-bar--state))
+      ;; Automatic re-shapes must not talk over whatever the command
+      ;; the user actually ran has to say.
+      (let ((inhibit-message t))
+        (elneo-room-bar-toggle-state shape)))))
+
+(defun elneo-room-bar--on-selection-change ()
+  "Expand the bar while its own window is selected, fold it otherwise.
+Runs from `post-command-hook' (see `elneo-room-bar-auto-expand').
+Only a move to a different window re-shapes the bar, so a manual
+toggle in the bar survives until the next switch.  A minibuffer
+prompt does not count as working in another window, and a bar that
+is not visible on the selected frame is left alone; a missing bar
+is never created here."
+  (when (and elneo-room-bar-auto-expand
+             (not (active-minibuffer-window)))
+    (let ((window (selected-window)))
+      (unless (eq window elneo-room-bar--last-selected-window)
+        (setq elneo-room-bar--last-selected-window window)
+        (let ((bar (elneo-room-bar--window-in-frame (selected-frame))))
+          (when bar
+            (elneo-room-bar--set-shape
+             (if (eq window bar) 'wide 'rail))))))))
+
+(defun elneo-room-bar-toggle-auto-expand (&optional arg)
+  "Toggle `elneo-room-bar-auto-expand'.
+With no ARG flip the value; non-nil ARG sets it directly."
+  (interactive "P")
+  (setq elneo-room-bar-auto-expand
+        (cond ((not arg) (not elneo-room-bar-auto-expand))
+              (t t)))
+  (message "Matrix: room bar %s"
+           (if elneo-room-bar-auto-expand
+               "expands while selected" "keeps one shape")))
 
 (defun elneo-room-bar--ensure ()
   "Create the bar buffer, hooks and state if needed."
@@ -536,6 +605,11 @@ window; the next `elneo-room-bar-show' on its frame fixes it."
     (add-hook 'elneo-room-update-hook #'elneo-room-bar--on-room-update)
     (add-hook 'elneo-session-trust-hook #'elneo-room-bar--on-session-state)
     (add-hook 'elneo-session-sync-hook #'elneo-room-bar--on-session-state)
+    (unless elneo-room-bar--selection-hook-installed
+      (setq elneo-room-bar--selection-hook-installed t)
+      ;; `C-x o' and window clicks do not run a hook of their own:
+      ;; the selected window is compared after every command.
+      (add-hook 'post-command-hook #'elneo-room-bar--on-selection-change))
     (elneo-room-bar-refresh-full)))
 
 (defun elneo-room-bar-ensure-on-frame (&optional frame)

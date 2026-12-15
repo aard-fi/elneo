@@ -3047,6 +3047,11 @@ value set in your init is replaced for this session only."
   (or (not elneo-room--backfilled)
       (>= (point) (elneo-room--input-beg-pos))))
 
+;; The declaration inside the macro only takes effect once this file
+;; is loaded; the autoloaded copy pins the property at startup so
+;; indenting the buffer earlier does not reflow the defkey forms.
+;;;###autoload
+(put 'elneo-room--defkey 'lisp-indent-function 2)
 (defmacro elneo-room--defkey (name char docstring &rest body)
   "Define NAME, the history-area binding for the bare key CHAR.
 The draft shares the room's keymap, so a bare history key must not

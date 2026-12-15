@@ -155,6 +155,9 @@ explicit per-buffer override (`Y' in the room) keep theirs."
                                        (eq elneo-room-bar--state 'rail)))
                                 "rail" "wide bar")))
      elneo-room-bar-toggle-state :transient t)
+    ("f" (lambda () (format "Auto-expand on select: %s"
+                            (if elneo-room-bar-auto-expand "on" "off")))
+     elneo-room-bar-toggle-auto-expand :transient t)
     ("r" "Refresh now" elneo-room-bar-refresh-full :transient t)
     ("b" "Toggle the room bar (show/hide)"
      elneo-room-bar-toggle-visibility :transient t)]])
