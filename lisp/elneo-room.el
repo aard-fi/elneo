@@ -252,12 +252,82 @@ buffers pick colors up again on their next re-render."
   :type 'boolean
   :group 'elneo-room)
 
-(defcustom elneo-open-file-function #'find-file
+(declare-function android-browse-url "android-win" (url &optional send))
+
+(defconst elneo-open-file--untrusted-modes
+  '(doc-view-mode doc-view-mode-maybe image-mode archive-mode)
+  "Modes that claim binary files this Emacs may not be able to show.
+`image-mode' is judged by `image-type-from-file-header' instead; the
+others need Ghostscript, LibreOffice or `unzip', which a phone Emacs
+usually lacks.  A mode the user installs for the same files —
+`pdf-view-mode' from pdf-tools — is trusted: installing it is their
+statement that Emacs renders PDFs here.")
+
+(defun elneo-open-file--mode-for (path)
+  "The major mode `auto-mode-alist' picks for PATH, or nil.
+Only a plain mode symbol counts; an entry that runs a chooser
+function is left to the fallback."
+  (let ((name (file-name-nondirectory path))
+        (case-fold-search t))
+    (catch 'found
+      (dolist (entry auto-mode-alist)
+        (when (and (stringp (car entry))
+                   (string-match-p (car entry) name))
+          (let ((fn (cdr-safe entry)))
+            (when (consp fn) (setq fn (car fn)))
+            (when (symbolp fn)
+              (throw 'found fn))))))))
+
+(defun elneo-open-file--mode-shows-p (path)
+  "Non-nil when a mode configured for PATH can show it on this system."
+  (let ((mode (elneo-open-file--mode-for path)))
+    (and mode
+         (fboundp mode)
+         (not (memq mode elneo-open-file--untrusted-modes)))))
+
+(defun elneo-open-file--emacs-p (path)
+  "Non-nil when PATH is a file Emacs can show on a phone.
+Pictures count when this Emacs decodes them.  Other files count when
+Emacs reads them as text, or when their name selects a mode the user
+installed for them — pdf-tools' `pdf-view-mode' for a PDF, say.
+Video, audio and unknown types have no mode and belong to an
+application; so do the stock viewers whose backend a phone lacks."
+  (or (and (display-images-p)
+           (ignore-errors (image-type-from-file-header path)))
+      (with-temp-buffer
+        (and (ignore-errors (insert-file-contents path nil 0 8192) t)
+             (not (eq buffer-file-coding-system 'no-conversion))))
+      (elneo-open-file--mode-shows-p path)))
+
+(defun elneo-open-file-default (path)
+  "Open the downloaded media file PATH the way this system expects.
+On Android, text files, pictures this Emacs decodes, and anything a
+mode the user installed can show — pdf-tools for PDFs, say — stay in
+Emacs; the rest, video and audio and archives and unknown types, goes
+to the application that claims it, so a binary never lands in a
+buffer of bytes.  The document provider turns the cache file into a
+`content://' URI first, and a system with no app for the type says so
+instead of falling back.  Elsewhere, visit PATH in Emacs
+\(`ready-player-mode' covers video and audio there)."
+  (if (and (featurep 'android)
+           (not (elneo-open-file--emacs-p path)))
+      (condition-case err
+          (android-browse-url (concat "file://" (expand-file-name path)))
+        (error
+         (message "Matrix: no application can open %s: %s"
+                  (file-name-nondirectory path)
+                  (error-message-string err))))
+    (find-file path)))
+
+(defcustom elneo-open-file-function #'elneo-open-file-default
   "Function to open a downloaded media file.
 Called with the cache file's path by `elneo-room-open-media-at-point'.
-With `ready-player-mode' active this just works for images, video
-and audio alike; a string-playing alternative is a small wrapper
-around `start-process' with mpv."
+`elneo-open-file-default' keeps text, displayable pictures, and files
+a mode you installed can show (a PDF under pdf-tools) inside Emacs on
+Android; everything else goes to another application.  Elsewhere it
+visits the file (with `ready-player-mode' active that just works for
+images, video and audio alike; a string-playing alternative is a
+small wrapper around `start-process' with mpv)."
   :type 'function
   :group 'elneo-room)
 
@@ -8083,6 +8153,44 @@ block."
   "Original file name of a media alist MEDIA, when the sender set one."
   (alist-get 'filename media))
 
+(defconst elneo-room--media-mime-extensions
+  '(("image/jpeg" . "jpg") ("image/png" . "png") ("image/gif" . "gif")
+    ("image/webp" . "webp") ("image/avif" . "avif") ("image/heic" . "heic")
+    ("image/heif" . "heif")
+    ("video/mp4" . "mp4") ("video/webm" . "webm")
+    ("video/quicktime" . "mov") ("video/3gpp" . "3gp")
+    ("video/x-matroska" . "mkv")
+    ("audio/mpeg" . "mp3") ("audio/mp4" . "m4a") ("audio/x-m4a" . "m4a")
+    ("audio/ogg" . "ogg") ("audio/opus" . "opus") ("audio/aac" . "aac")
+    ("audio/wav" . "wav") ("audio/x-wav" . "wav")
+    ("audio/flac" . "flac") ("audio/webm" . "weba")
+    ("application/pdf" . "pdf"))
+  "MIME types whose file extension is worth spelling out.
+Cache files otherwise stay extensionless when the event carries no
+file name, and Android's content provider derives the type from the
+name — without it the system offers document browsers, not the
+gallery or a media player.")
+
+(defun elneo-room--mime-extension (mime)
+  "A file extension for MIME, or nil."
+  (when (stringp mime)
+    (let* ((base (downcase (car (split-string mime ";"))))
+           (sub (and (string-match "\\`[^/]+/\\([^/]+\\)\\'" base)
+                     (match-string 1 base))))
+      (or (cdr (assoc base elneo-room--media-mime-extensions))
+          (and sub (string-match-p "\\`[a-z0-9]+\\'" sub) sub)))))
+
+(defun elneo-room--media-file-name (name media)
+  "NAME for MEDIA's download, with an extension when it lacks one.
+An empty or nil NAME becomes \"media\".  The extension comes from
+MEDIA's mimetype, so the cache file — and Android's content
+provider, which derives the type from the name — knows what the
+file is even when the event carried no file name."
+  (let* ((name (if (and (stringp name) (> (length name) 0)) name "media"))
+         (ext (and (not (file-name-extension name))
+                   (elneo-room--mime-extension (alist-get 'mimetype media)))))
+    (if ext (concat name "." ext) name)))
+
 (defun elneo-room--media-size-tag (media)
   "Human-readable \" (size, duration)\" suffix for MEDIA, or \"\"."
   (let* ((size (alist-get 'size media))
@@ -8348,7 +8456,7 @@ the played face."
          elneo-room--profile (alist-get 'source media) "file"
          (lambda (_profile event)
            (elneo-room--on-voice-file buffer event-id event))
-         "voice")))))
+         (elneo-room--media-file-name "voice" media))))))
 
 (defun elneo-room--on-voice-file (buffer event-id event)
   "Play the `updateMediaFile' response EVENT for voice note EVENT-ID.
@@ -8386,8 +8494,9 @@ arrives as a copy it can."
          (media (cdr hit)))
     (if (not media)
         (user-error "No media at point")
-      (let* ((name (or (get-text-property (car hit) 'elneo-room-media-name)
-                       "media"))
+      (let* ((name (elneo-room--media-file-name
+                    (get-text-property (car hit) 'elneo-room-media-name)
+                    media))
              (buffer (current-buffer)))
         (message "Matrix: downloading %s..." name)
         (elneo-download-media
@@ -8407,8 +8516,9 @@ defaulting to the media's file name."
          (media (cdr hit)))
     (if (not media)
         (user-error "No media at point")
-      (let* ((name (or (get-text-property (car hit) 'elneo-room-media-name)
-                       "media"))
+      (let* ((name (elneo-room--media-file-name
+                    (get-text-property (car hit) 'elneo-room-media-name)
+                    media))
              ;; The prompt can hand back a `~/'-abbrevation or a
              ;; relative name exactly as typed; the copy below must
              ;; see it expanded (the save-dir branch expands through
