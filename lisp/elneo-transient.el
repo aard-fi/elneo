@@ -89,6 +89,13 @@ explicit per-buffer override (`Y' in the room) keep theirs."
   ;; elneo-room is not needed until the menu is used.
   (require 'elneo-room)
   (elneo-room--set-default-and-redraw 'elneo-room-load-embedded-images))
+
+(defun elneo-transient-cycle-separator-hints ()
+  "Cycle the draft separator hint style, redrawing open rooms."
+  (interactive)
+  (require 'elneo-room)
+  (elneo-room-cycle-separator-hints))
+
 ;;;###autoload (autoload 'elneo-transient-dispatch "elneo-transient" nil t)
 (transient-define-prefix elneo-transient-dispatch ()
   "Room bar options: sorting, display modes, filters."
@@ -129,7 +136,13 @@ explicit per-buffer override (`Y' in the room) keep theirs."
      elneo-transient-toggle-trust-marks :transient t)
     ("Y" (lambda () (format "Embedded rich-body images: %s"
                             (if elneo-room-load-embedded-images "on" "off")))
-     elneo-transient-toggle-embedded-images :transient t)]
+     elneo-transient-toggle-embedded-images :transient t)
+    ("H" (lambda () (format "Draft hint line: %s"
+                            (pcase elneo-room-separator-hints
+                              ('default "full") ('short "short")
+                              ((pred stringp) "custom string")
+                              (_ "custom"))))
+     elneo-transient-cycle-separator-hints :transient t)]
    ["Bar"
     ("k" (lambda () (format "Mouse click on a room: %s"
                             (pcase elneo-room-bar-click-action

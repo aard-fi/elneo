@@ -550,5 +550,60 @@ its markers exist as after a first-page render."
                       t)))
       (kill-buffer buf)))
 
+  ;; --- the hint style: `short' trades the RET hint for width.
+
+  (let ((buf (mx-send-setup)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((elneo-room-separator-hints 'short))
+            (let ((line (elneo-room--separator-text)))
+              (mx-check "short hints: the plain draft drops the RET hint"
+                        (and (string-search "RET sends" line) t) nil)
+              (mx-check "short hints: the plain draft still names C-j"
+                        (and (string-search "C-j newline" line) t) t)
+              (mx-check "short hints: the plain draft fits 50 columns"
+                        (<= (string-width line) 50) t))
+            (let* ((elneo-room--reply-to "$other")
+                   (elneo-room--reply-sender "Ann")
+                   (elneo-room--edit-to nil)
+                   (line (elneo-room--separator-text)))
+              (mx-check "short hints: a reply drops the RET hint too"
+                        (and (string-search "RET sends" line) t) nil)
+              (mx-check "short hints: a reply still names its target"
+                        (and (string-search "reply to Ann" line) t) t))
+            (let* ((elneo-room--reply-to nil)
+                   (elneo-room--edit-to "$mine")
+                   (line (elneo-room--separator-text)))
+              (mx-check "short hints: an edit fits 50 columns"
+                        (<= (string-width line) 50) t)))
+          ;; A custom string applies to every mode; %s is the label.
+          (let ((elneo-room-separator-hints "%s: C-c C-a attach"))
+            (mx-check "custom hints: the string takes the mode label"
+                      (and (string-search "draft: C-c C-a attach"
+                                          (elneo-room--separator-text)) t)
+                      t))
+          ;; A custom alist is per mode; unnamed modes keep the default.
+          (let ((elneo-room-separator-hints
+                 '((draft . "just type"))))
+            (mx-check "custom hints: an alist applies to its mode"
+                      (and (string-search "just type"
+                                          (elneo-room--separator-text)) t)
+                      t)
+            (let ((elneo-room--reply-to "$other")
+                  (elneo-room--reply-sender "Ann"))
+              (mx-check "custom hints: unnamed modes keep the default"
+                        (and (string-search "RET sends"
+                                            (elneo-room--separator-text)) t)
+                        t))))
+      (kill-buffer buf)))
+
+  ;; The cycle flips the session value; init keeps a custom one.
+  (let ((elneo-room-separator-hints 'default))
+    (elneo-room-cycle-separator-hints)
+    (mx-check "cycle: default goes short" elneo-room-separator-hints 'short)
+    (elneo-room-cycle-separator-hints)
+    (mx-check "cycle: short goes back to full"
+              elneo-room-separator-hints 'default))
+
   (message "results: %d passed, %d failed" pass fail)
   (kill-emacs (if (zerop fail) 0 1)))

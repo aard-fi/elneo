@@ -2909,30 +2909,83 @@ buffer text, so an untouched draft still counts as empty on send."
                        'face 'elneo-room-input-placeholder
                        'cursor t)))))))
 
+(defconst elneo-room--separator-hints-default
+  '((draft . "%s: RET sends · C-j newline · C-c C-a attach · C-c C-d dired")
+    (reply . "%s: RET sends · C-j newline · C-c C-k cancels")
+    (edit  . "%s: RET sends · C-j newline · C-c C-k cancels"))
+  "Separator content in the `default' hint style, keyed by mode.
+`elneo-room--separator-text' fills in %s with the mode label.")
+
+(defconst elneo-room--separator-hints-short
+  '((draft . "C-j newline · C-c C-a attach · C-c C-d dired")
+    (reply . "%s: C-j newline · C-c C-k cancels")
+    (edit  . "editing: C-j newline · C-c C-k cancels"))
+  "Separator content in the `short' hint style, keyed by mode.
+The RET hint goes everywhere — the empty draft's placeholder
+already says RET sends — and the plain draft drops its label,
+which that placeholder also carries.")
+
+(defcustom elneo-room-separator-hints 'default
+  "What the separator line above the draft spells out.
+The line names the mode — \"draft\", \"reply to Ann\", \"editing
+message\" — and its chord hints.  `default' names every chord;
+`short' drops the \"RET sends\" hint, which the empty draft's
+placeholder already shows, to fit a phone-sized frame.
+
+A string replaces the content in every mode; an alist keyed by
+`draft', `reply' and `edit' replaces it per mode, keeping the
+`default' content for modes it does not name.  Both are format
+strings where %s stands for the mode label, e.g.
+\"%s: C-j newline\"."
+  :type '(choice
+          (const :tag "Name every chord" default)
+          (const :tag "Short (no RET hint)" short)
+          (string :tag "Format string for every mode")
+          (alist :tag "Format strings per mode"
+                 :key-type (choice (const draft) (const reply) (const edit))
+                 :value-type (string :tag "Format string")))
+  :group 'elneo-room)
+
+(defun elneo-room--separator-hint-format (mode)
+  "Separator content format string for MODE.
+See `elneo-room-separator-hints'."
+  (pcase elneo-room-separator-hints
+    ('default (alist-get mode elneo-room--separator-hints-default))
+    ('short (alist-get mode elneo-room--separator-hints-short))
+    ((pred stringp) elneo-room-separator-hints)
+    (_ (or (alist-get mode elneo-room-separator-hints)
+           (alist-get mode elneo-room--separator-hints-default)))))
+
 (defun elneo-room--separator-text ()
   "Current separator line text (without the trailing newline)."
-  (cond
-   (elneo-room--reply-to
-    (format "── reply to %s%s: RET sends · C-j newline · C-c C-k cancels ──"
-            ;; Anon mode fakes the name; the reply target's event id
-            ;; resolves the mxid (the fake keyed on it matches the
-            ;; message line), falling back to the name itself.
-            (if elneo-anon-mode
-                (let ((parent (gethash elneo-room--reply-to
-                                       elneo-room--seen)))
-                  (elneo-anon--person (and parent (plist-get parent :sender))
-                                      elneo-room--reply-sender))
-              elneo-room--reply-sender)
-            ;; The send sorts into the target's thread when it names
-            ;; one (the separator is the only place the room view
-            ;; shows it ahead of the send).
-            (let ((parent (gethash elneo-room--reply-to
-                                   elneo-room--seen)))
-              (if (and parent (plist-get parent :thread-root))
-                  " (in thread)" ""))))
-   (elneo-room--edit-to
-    "── editing message: RET sends · C-j newline · C-c C-k cancels ──")
-   (t "── draft: RET sends · C-j newline · C-c C-a attach · C-c C-d dired ──")))
+  (let* ((reply elneo-room--reply-to)
+         (mode (cond (reply 'reply)
+                     (elneo-room--edit-to 'edit)
+                     (t 'draft)))
+         (label
+          (pcase mode
+            ('reply
+             (format "reply to %s%s"
+                     ;; Anon mode fakes the name; the reply target's
+                     ;; event id resolves the mxid (the fake keyed on it
+                     ;; matches the message line), falling back to the
+                     ;; name itself.
+                     (if elneo-anon-mode
+                         (let ((parent (gethash reply elneo-room--seen)))
+                           (elneo-anon--person
+                            (and parent (plist-get parent :sender))
+                            elneo-room--reply-sender))
+                       elneo-room--reply-sender)
+                     ;; The send sorts into the target's thread when it
+                     ;; names one (the separator is the only place the
+                     ;; room view shows it ahead of the send).
+                     (let ((parent (gethash reply elneo-room--seen)))
+                       (if (and parent (plist-get parent :thread-root))
+                           " (in thread)" ""))))
+            ('edit "editing message")
+            (_ "draft"))))
+    (format "── %s ──"
+            (format (elneo-room--separator-hint-format mode) label))))
 
 (defun elneo-room--update-separator ()
   "Rewrite the separator line to match the current reply state."
@@ -2951,6 +3004,24 @@ buffer text, so an untouched draft still counts as empty on send."
                             'face 'elneo-room-input-separator
                             'read-only t)))
       (elneo-room--mark-history-readonly))))
+
+(defun elneo-room--update-separators ()
+  "Rewrite the separator line in every live room buffer."
+  (dolist (buffer (hash-table-values elneo-room--buffers))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (elneo-room--update-separator)))))
+
+(defun elneo-room-cycle-separator-hints ()
+  "Cycle `elneo-room-separator-hints' between `default' and `short'.
+Open room buffers redraw their separator line at once.  A custom
+value set in your init is replaced for this session only."
+  (interactive)
+  (setq elneo-room-separator-hints
+        (if (eq elneo-room-separator-hints 'short) 'default 'short))
+  (elneo-room--update-separators)
+  (message "Matrix: draft hints %s"
+           (if (eq elneo-room-separator-hints 'short) "short" "full")))
 
 (defun elneo-room--reset-input-area (draft)
   "Append the blank line, separator line and writable DRAFT tail.
