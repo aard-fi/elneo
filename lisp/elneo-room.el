@@ -952,6 +952,14 @@ Live messages are inserted there; it advances past inserted text.")
 (defvar-local elneo-room--input-beg nil
   "Buffer-local: marker at the start of the writable draft area.")
 
+(defun elneo-room--scroll-to-reveal-cursor-p (window)
+  "Return non-nil when redisplay should reveal WINDOW's cursor line.
+Installed buffer-locally as `make-cursor-line-fully-visible'.  Nil at
+`point-max' keeps the draft's partly visible last line from snapping
+the view back after a scroll (Emacs bug#82015)."
+  (with-current-buffer (window-buffer window)
+    (< (window-point window) (point-max))))
+
 (define-derived-mode elneo-room-mode fundamental-mode "Matrix Room"
   "Major mode for a Matrix room buffer.
 The buffer ends in a writable input area: RET there sends the
@@ -971,6 +979,9 @@ them the same way (tags into the draft, nothing sent until RET)."
   ;; continuation lines indented to the body column, matching the hard
   ;; newlines inside messages (laid by `elneo-room--append-messages').
   (setq-local word-wrap t)
+  ;; Don't recenter on the draft's partly visible last line.
+  (setq-local make-cursor-line-fully-visible
+              #'elneo-room--scroll-to-reveal-cursor-p)
   (add-hook 'post-command-hook #'elneo-room--post-command nil t)
   (add-hook 'kill-buffer-hook #'elneo-room--draft-kill-save nil t)
   ;; Spell-checking other people's messages is noise: opt out of plain
