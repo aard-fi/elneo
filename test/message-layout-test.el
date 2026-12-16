@@ -1,0 +1,499 @@
+;;; message-layout-test.el --- message layout and point commands -*- lexical-binding: t; -*-
+
+;; Characterisation tests for the room message renderer before message
+;; layout becomes style-driven.  They go through the same entry points
+;; production uses — append/hooks/key commands — so the format engine
+;; and block-property refactors can change internals without touching
+;; the expectations here.  The quote-line point commands are the one
+;; known exception: today a quote is a gap, and the layout work makes
+;; it belong to the containing message.
+;;
+;; Run: emacs -Q --batch -L lisp -l test/message-layout-test.el
+
+(require 'cl-lib)
+(require 'elneo-room)
+(require 'elneo-thread)
+
+(set-time-zone-rule "UTC")
+
+(let ((pass 0) (fail 0)
+      (mx-ts 1737043200000))
+  (defun mx-check (label got expected)
+    (if (equal got expected)
+        (progn (cl-incf pass) (message "ok: %s" label))
+      (cl-incf fail)
+      (message "FAIL: %s — got %S, expected %S" label got expected)))
+
+  (defun mx-msg (id body &rest props)
+    "A message plist with defaults for layout tests."
+    (let ((msg (list :event-id id :ts mx-ts :sender "@ann:hs"
+                     :sender-name "Ann" :is-own nil :msgtype "m.text"
+                     :body body)))
+      (while props
+        (setq msg (plist-put msg (pop props) (pop props))))
+      msg))
+
+  (defun mx-poll (&rest options)
+    "A disclosed single-choice poll; OPTIONS are (ID TEXT COUNT OWN VOTERS)."
+    (list :question "Lunch?" :kind "m.disclosed" :max-selections 1
+          :ended nil
+          :options (mapcar (lambda (o)
+                             (list :id (nth 0 o) :text (nth 1 o)
+                                   :count (nth 2 o) :own (nth 3 o)
+                                   :voters (nth 4 o)))
+                           options)))
+
+  (defun mx-room ()
+    "A room buffer set up for direct rendering, with no network."
+    (let ((buf (generate-new-buffer " *mx-layout-room*")))
+      (with-current-buffer buf
+        (elneo-room-mode)
+        (setq-local elneo-room--profile "mxtest")
+        (setq-local elneo-room--room-id "!r:mxtest.org")
+        (setq-local elneo-room--seen (make-hash-table :test 'equal))
+        (setq-local elneo-room--reactions (make-hash-table :test 'equal))
+        (setq-local elneo-room--receipts (make-hash-table :test 'equal))
+        (setq-local elneo-room--media-pending (make-hash-table :test 'equal))
+        (setq-local elneo-room--backfilled t)
+        (setq-local elneo-room-avatars t)
+        (puthash (cons "mxtest" "!r:mxtest.org") buf elneo-room--buffers))
+      buf))
+
+  (defun mx-render (msgs &optional avatars)
+    "Render MSGS in a scratch room and return the visible text."
+    (let ((buf (mx-room)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local elneo-room-avatars (and avatars t))
+            (elneo-room--append-messages msgs)
+            (buffer-substring-no-properties (point-min) (point-max)))
+        (kill-buffer buf))))
+
+  (defun mx-room-with (msgs)
+    "A room buffer containing MSGS and the draft area."
+    (let ((buf (mx-room)))
+      (with-current-buffer buf
+        (elneo-room--append-messages msgs)
+        (elneo-room--reset-input-area ""))
+      buf))
+
+  (defun mx-goto (needle &optional line-start)
+    "Point at NEEDLE, or at the start of its line with LINE-START."
+    (goto-char (point-min))
+    (unless (search-forward needle nil t)
+      (error "Test text not found: %s" needle))
+    (if line-start
+        (goto-char (line-beginning-position))
+      (goto-char (match-beginning 0))))
+
+  (defun mx-copy-at (needle &optional line-start)
+    "Copy the message at NEEDLE; return (:ok BODY) or (:error MSG)."
+    (mx-goto needle line-start)
+    (let (killed)
+      (cl-letf (((symbol-function 'kill-new)
+                 (lambda (s &optional _) (setq killed s))))
+        (condition-case err
+            (progn (call-interactively #'elneo-room--c)
+                   (list :ok killed))
+          (user-error (list :error (error-message-string err)))))))
+
+  (defun mx-reply-at (needle &optional line-start)
+    "Reply at NEEDLE; return (:ok REPLY-ID) or (:error MSG)."
+    (mx-goto needle line-start)
+    (setq elneo-room--reply-to nil)
+    (condition-case err
+        (progn (call-interactively #'elneo-room--r)
+               (list :ok elneo-room--reply-to))
+      (user-error (list :error (error-message-string err)))))
+
+  (defun mx-reactor-at (needle &optional line-start)
+    "React at NEEDLE; return the captured (ID KEY), or an error list."
+    (mx-goto needle line-start)
+    (let (sent)
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (&rest _) "👍"))
+                ((symbol-function 'elneo-send-reaction)
+                 (lambda (_profile _room id key &rest _)
+                   (setq sent (list id key)))))
+        (condition-case err
+            (progn (call-interactively #'elneo-room--X)
+                   (list :ok sent))
+          (user-error (list :error (error-message-string err)))))))
+
+  (defun mx-pin-at (needle &optional line-start)
+    "Pin at NEEDLE; return the captured event id or an error list."
+    (mx-goto needle line-start)
+    (let (sent)
+      (cl-letf (((symbol-function 'elneo-send-pin)
+                 (lambda (_profile _room id &rest _)
+                   (setq sent id))))
+        (condition-case err
+            (progn (call-interactively #'elneo-room--pin)
+                   (list :ok sent))
+          (user-error (list :error (error-message-string err)))))))
+
+  (defun mx-pending-read-at (needle &optional line-start)
+    "The pending read mark after moving point to NEEDLE."
+    (mx-goto needle line-start)
+    (setq-local elneo-room--read-pending-id nil
+                elneo-room--read-sent-id nil)
+    (cl-letf (((symbol-function 'run-with-idle-timer)
+               (lambda (&rest _) nil)))
+      (elneo-room--maybe-mark-read))
+    elneo-room--read-pending-id)
+
+  ;; ---- classic rendering ----
+  ;;
+  ;; These pin what the default style draws today.  They deliberately use
+  ;; append-messages, not the renderer helpers, so moving the renderer to
+  ;; a format engine keeps them as the classic-output guard.
+
+  (let* ((plain "16:00 Ann            hello world\n")
+         (reply (concat "16:00 Bob            the parent\n"
+                        "16:00 Ann            ↳ Bob: the parent\n"
+                        "                     the reply\n"))
+         (pic (mx-msg "$p" "pic.png" :msgtype "m.image"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png")
+                               (filename . "pic.png"))))
+         (sticker (mx-msg "$p" "wave" :msgtype "m.sticker"
+                          :media '((source (url . "mxc://h/s"))
+                                   (mimetype . "image/png"))))
+         (vid (mx-msg "$p" "clip.mp4" :msgtype "m.video"
+                      :media '((source (url . "mxc://h/v"))
+                               (thumb_source (url . "mxc://h/t"))
+                               (mimetype . "video/mp4")
+                               (filename . "clip.mp4"))))
+         (rich (mx-msg "$p" "fallback" :formatted-body "<b>bold</b> and plain"))
+         (poll (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                       :poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                                      '("o2" "Sushi" 0 nil nil)))))
+    (mx-check "classic: plain line without avatars"
+              (mx-render (list (mx-msg "$p" "hello world"))) plain)
+    (mx-check "classic: plain line with the avatar cell"
+              (mx-render (list (mx-msg "$p" "hello world")) t)
+              (concat "A  " plain))
+    (mx-check "classic: hard newline indents to the body column"
+              (mx-render (list (mx-msg "$p" "one\ntwo")))
+              (concat "16:00 Ann            one\n"
+                      "                     two\n"))
+    (mx-check "classic: emote keeps its star prefix"
+              (mx-render (list (mx-msg "$p" "waves" :msgtype "m.emote")))
+              "16:00 * Ann waves\n")
+    (mx-check "classic: member event has no sender column"
+              (mx-render (list (mx-msg "$p" "joined the room"
+                                       :msgtype "m.member")))
+              "16:00 joined the room\n")
+    (mx-check "classic: reply quote and indented body"
+              (mx-render
+               (list (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                             :sender-name "Bob")
+                     (mx-msg "$p" "the reply" :reply-to "$parent")))
+              reply)
+    (mx-check "classic: reaction row under the body"
+              (mx-render
+               (list (mx-msg "$p" "react me"
+                             :reactions '((:key "👍" :count 1)))))
+              (concat "16:00 Ann            react me\n"
+                      "                     ‹ 👍\n"))
+    (mx-check "classic: poll option rows under the body"
+              (mx-render (list poll))
+              (concat "16:00 Ann            Lunch?\n"
+                      "                     ☑ Pizza (1)\n"
+                      "                     ☐ Sushi\n"))
+    (mx-check "classic: picture placeholder on its own indented line"
+              (mx-render (list pic))
+              (concat "16:00 Ann            \n"
+                      "                     [image: pic.png]\n"))
+    (mx-check "classic: sticker placeholder uses its alt text"
+              (mx-render (list sticker))
+              (concat "16:00 Ann            \n"
+                      "                     [sticker: wave]\n"))
+    (mx-check "classic: video preview and tag rows"
+              (mx-render (list vid))
+              (concat "16:00 Ann            \n"
+                      "                     [video: clip.mp4]\n"
+                      "                     [video: clip.mp4]\n"))
+    (mx-check "classic: rich body renders inline"
+              (mx-render (list rich))
+              "16:00 Ann            bold and plain\n")
+    (mx-check "classic: status riders follow the body"
+              (mx-render (list (mx-msg "$p" "edited msg"
+                                       :edited t :pending t
+                                       :sender-trust "verified")))
+              "16:00 Ann            edited msg (edited) ⏱\n")
+    (mx-check "classic: read check rides after the body"
+              (mx-render (list (mx-msg "$p" "seen msg"
+                                       :read-check t
+                                       :read-by '("@bob:hs"))))
+              "16:00 Ann            seen msg ✓✓\n"))
+
+  ;; ---- point commands on a multi-row block ----
+
+  (let ((msgs
+         (list
+          (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                  :sender-name "Bob")
+          (mx-msg "$p" "the reply" :reply-to "$parent" :is-own t
+                  :reactions '((:key "👍" :count 1)) :edited t
+                  :read-check t :read-by '("@bob:hs")
+                  :poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                                 '("o2" "Sushi" 0 nil nil)))
+          (mx-msg "$after" "afterward"))))
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; Header, body, poll, reaction and riders all belong to the
+            ;; reply; the quote is still a gap today.
+            (dolist (case (list (list "header" "Ann" t)
+                                (list "quote" "↳" nil)
+                                (list "body" "the reply" t)
+                                (list "poll" "Pizza" t)
+                                (list "reaction" "👍" t)
+                                (list "status" "(edited)" nil)
+                                (list "check" "✓✓" nil)))
+              (let* ((label (nth 0 case))
+                     (needle (nth 1 case))
+                     (line-start (nth 2 case))
+                     (copy (mx-copy-at needle line-start))
+                     (reply (mx-reply-at needle line-start)))
+                (if (equal label "quote")
+                    (progn
+                      (mx-check (format "point: %s currently has no message (copy)"
+                                        label)
+                                (and (eq (car copy) :error)
+                                     (string-match-p "No message at point"
+                                                     (cadr copy))
+                                     t)
+                                t)
+                      (mx-check (format "point: %s currently has no message (reply)"
+                                        label)
+                                (and (eq (car reply) :error)
+                                     (string-match-p "No message at point"
+                                                     (cadr reply))
+                                     t)
+                                t))
+                  (mx-check (format "point: copy resolves from %s" label)
+                            copy (list :ok "the reply"))
+                  (mx-check (format "point: reply resolves from %s" label)
+                            reply (list :ok "$p"))))))
+        (kill-buffer buf)))
+
+    ;; Every message command goes through the same point resolution.
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (mx-check "key: react resolves from the header"
+                      (mx-reactor-at "Ann" t)
+                      (list :ok '("$p" "👍")))
+            (mx-check "key: react resolves from the body"
+                      (mx-reactor-at "the reply" t)
+                      (list :ok '("$p" "👍")))
+            (mx-check "key: pin resolves from the header"
+                      (mx-pin-at "Ann" t)
+                      (list :ok "$p")))
+          (kill-buffer buf)))
+
+    ;; Edit and delete need an own text message; keep each command's
+    ;; draft state in its own buffer.
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (mx-goto "Ann" t)
+            (call-interactively #'elneo-room--e)
+            (mx-check "key: edit resolves from the header"
+                      elneo-room--edit-to "$p"))
+        (kill-buffer buf)))
+
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let (redacted)
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                        ((symbol-function 'elneo-redact-message)
+                         (lambda (_profile _room id &rest _)
+                           (setq redacted id))))
+                (mx-goto "the reply" t)
+                (call-interactively #'elneo-room--d))
+              (mx-check "key: delete resolves from the body"
+                        redacted "$p")))
+        (kill-buffer buf)))
+
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let (root)
+              (cl-letf (((symbol-function 'elneo-thread-open)
+                         (lambda (_profile _room root-id &rest _)
+                           (setq root root-id))))
+                (mx-goto "the reply" t)
+                (call-interactively #'elneo-room--t))
+              (mx-check "key: thread resolves from the body"
+                        root "$p")))
+        (kill-buffer buf)))
+
+    ;; RET on the quote still jumps to the quoted parent, not the reply.
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let (target)
+              (cl-letf (((symbol-function 'elneo-room--jump-to-reply)
+                         (lambda (id) (setq target id))))
+                (mx-goto "↳" nil)
+                (call-interactively #'elneo-room--ret))
+              (mx-check "key: RET on a quote jumps to its parent"
+                        target "$parent")))
+        (kill-buffer buf))))
+
+  ;; ---- element-specific commands ----
+
+  (let ((buf (mx-room-with
+              (list (mx-msg "$p" "pic.png" :msgtype "m.image"
+                            :media '((source (url . "mxc://h/p"))
+                                     (mimetype . "image/png")
+                                     (filename . "pic.png")))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let (download)
+            (cl-letf (((symbol-function 'elneo-download-media)
+                       (lambda (profile source kind _cb name)
+                         (setq download (list profile source kind name)))))
+              (mx-goto "[image: pic.png]" nil)
+              (call-interactively #'elneo-room-open-media-at-point))
+            (mx-check "media: open resolves the media property on its row"
+                      download '("mxtest" ((url . "mxc://h/p")) "file"
+                                 "pic.png"))))
+      (kill-buffer buf)))
+
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (buf (mx-room-with
+               (list (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                             :poll poll)))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let (vote)
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (&rest _) "Pizza (1)"))
+                      ((symbol-function 'elneo-poll-vote)
+                       (lambda (_profile _room id selections &rest _)
+                         (setq vote (list id selections)))))
+              (mx-goto "Pizza" t)
+              (call-interactively #'elneo-room--p))
+            (mx-check "poll: vote resolves the poll event from an option row"
+                      vote '("$p" ("o1")))))
+      (kill-buffer buf)))
+
+  ;; ---- read marker positions ----
+
+  (let ((msgs (list (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                            :sender-name "Bob")
+                    (mx-msg "$p" "the reply" :reply-to "$parent"
+                            :reactions '((:key "👍" :count 1))))))
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local elneo-room-read-style 'cursor)
+            (mx-check "read: cursor on a message header before the body is not read yet"
+                      (mx-pending-read-at "Ann" t) "$parent")
+            (mx-check "read: cursor inside the body is not read yet"
+                      (mx-pending-read-at "the reply" t) "$parent")
+            (mx-check "read: cursor past the body anchor marks the reply"
+                      (mx-pending-read-at "👍" t) "$p"))
+        (kill-buffer buf))))
+
+  ;; ---- live updates through the public hooks ----
+
+  (let ((buf (mx-room-with
+              (list (mx-msg "$before" "before")
+                    (mx-msg "$p" "react me"
+                            :reactions '((:key "👍" :count 1)))
+                    (mx-msg "$after" "after")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p"
+                 :reactions '((:key "❤" :count 2))))
+          (mx-check "update: reaction line refreshes in place"
+                    (progn
+                      (goto-char (point-min))
+                      (list (and (search-forward "‹ ❤ ×2" nil t) t)
+                            (and (search-forward "👍" nil t))))
+                    (list t nil))
+          (mx-check "update: neighbors survive a reaction update"
+                    (progn
+                      (goto-char (point-min))
+                      (list (and (search-forward "before" nil t) t)
+                            (and (search-forward "after" nil t) t)))
+                    (list t t))
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :reactions nil))
+          (mx-check "update: empty reaction list removes the line"
+                    (progn
+                      (goto-char (point-min))
+                      (and (not (search-forward "‹" nil t)) t))
+                    t))
+      (kill-buffer buf)))
+
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (new-poll (mx-poll (list "o1" "Pasta" 3 t '("@a:hs" "@b:hs" "@me:hs"))
+                            '("o2" "Sushi" 0 nil nil)))
+         (buf (mx-room-with
+               (list (mx-msg "$before" "before")
+                     (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                             :poll poll)
+                     (mx-msg "$after" "after")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (elneo-room--on-poll-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :poll new-poll))
+          (mx-check "update: poll rows refresh in place"
+                    (progn
+                      (goto-char (point-min))
+                      (list (and (search-forward "Pasta (3)" nil t) t)
+                            (and (search-forward "Pizza" nil t))))
+                    (list t nil))
+          (mx-check "update: neighbors survive a poll update"
+                    (progn
+                      (goto-char (point-min))
+                      (list (and (search-forward "before" nil t) t)
+                            (and (search-forward "after" nil t) t)))
+                    (list t t)))
+      (kill-buffer buf)))
+
+  ;; ---- thread root through the public open path ----
+
+  (let* ((page `((@ok . t)
+                 (room_id . "!r:mxtest.org")
+                 (thread_root . "$root")
+                 (root . ((event_id . "$root")
+                          (sender . "@ann:hs")
+                          (body . "the root")
+                          (ts . ,mx-ts)
+                          (msgtype . "m.text")))
+                 (messages . [])))
+         (buf (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                         (lambda (_profile _room _root _limit _from cb)
+                           (funcall cb "mxtest" page)))
+                        ((symbol-function 'pop-to-buffer) #'ignore))
+                (elneo-thread-open "mxtest" "!r:mxtest.org" "$root" nil))))
+    (unwind-protect
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (search-forward "the root")
+          (goto-char (line-beginning-position))
+          (mx-check "thread: the pinned root uses the classic layout"
+                    (buffer-substring-no-properties
+                     (line-beginning-position) (line-end-position))
+                    "@  16:00 @ann:hs        the root")
+          (mx-check "point: copy resolves from the thread root block"
+                    (mx-copy-at "the root" t)
+                    (list :ok "the root")))
+      (kill-buffer buf)))
+
+  (message "message-layout-test: %d passed, %d failed" pass fail)
+  (kill-emacs (if (= fail 0) 0 1)))
