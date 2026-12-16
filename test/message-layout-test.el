@@ -77,6 +77,33 @@
         (elneo-room--reset-input-area ""))
       buf))
 
+  (defun mx-block-covered-p (beg end id)
+    "Non-nil when every character in BEG..END belongs to ID's block."
+    (let ((pos beg))
+      (while (and (< pos end)
+                  (equal (get-text-property pos 'elneo-room-msg-block) id))
+        (setq pos (1+ pos)))
+      (= pos end)))
+
+  (defun mx-check-block-contract (label msgs ids)
+    "Check B1 block membership and bounds for IDS rendered from MSGS."
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (dolist (id ids)
+              (let ((old (elneo-room--block-bounds id))
+                    (new (elneo-room--msg-block-bounds id)))
+                (mx-check (format "block: %s %s bounds match the walker"
+                                  label id)
+                          new old)
+                (mx-check (format "block: %s %s covers the block and its newline"
+                                  label id)
+                          (and new
+                               (eq (char-after (1- (cdr new))) ?\n)
+                               (mx-block-covered-p (car new) (cdr new) id))
+                          t))))
+        (kill-buffer buf))))
+
   (defun mx-goto (needle &optional line-start)
     "Point at NEEDLE, or at the start of its line with LINE-START."
     (goto-char (point-min))
@@ -227,6 +254,70 @@
                                        :read-check t
                                        :read-by '("@bob:hs"))))
               "16:00 Ann            seen msg ✓✓\n"))
+
+  ;; ---- B1: block membership and bounds ----
+
+  (let ((buf (mx-room-with (list (mx-msg "$plain" "hello")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (mx-check "block: membership includes the leading avatar cell"
+                    (list (get-text-property (point-min) 'elneo-room-msg-block)
+                          (eq (car (elneo-room--msg-block-bounds "$plain"))
+                              (point-min)))
+                    '("$plain" t)))
+      (kill-buffer buf)))
+
+  (dolist (case
+           (list
+            (list "plain" (list (mx-msg "$plain" "hello")) '("$plain"))
+            (list "emote"
+                  (list (mx-msg "$p" "waves" :msgtype "m.emote")) '("$p"))
+            (list "member"
+                  (list (mx-msg "$p" "joined the room" :msgtype "m.member"))
+                  '("$p"))
+            (list "reply"
+                  (list (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                                :sender-name "Bob")
+                        (mx-msg "$p" "the reply" :reply-to "$parent"))
+                  '("$parent" "$p"))
+            (list "multiline" (list (mx-msg "$p" "one\ntwo")) '("$p"))
+            (list "rich"
+                  (list (mx-msg "$p" "fallback"
+                                :formatted-body "<b>bold</b> and plain"))
+                  '("$p"))
+            (list "picture"
+                  (list (mx-msg "$p" "pic.png" :msgtype "m.image"
+                                :media '((source (url . "mxc://h/p"))
+                                         (mimetype . "image/png")
+                                         (filename . "pic.png"))))
+                  '("$p"))
+            (list "sticker"
+                  (list (mx-msg "$p" "wave" :msgtype "m.sticker"
+                                :media '((source (url . "mxc://h/s"))
+                                         (mimetype . "image/png"))))
+                  '("$p"))
+            (list "video preview"
+                  (list (mx-msg "$p" "clip.mp4" :msgtype "m.video"
+                                :media '((source (url . "mxc://h/v"))
+                                         (thumb_source (url . "mxc://h/t"))
+                                         (mimetype . "video/mp4")
+                                         (filename . "clip.mp4"))))
+                  '("$p"))
+            (list "poll"
+                  (list (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                                :poll (mx-poll
+                                       (list "o1" "Pizza" 1 t '("@me:hs"))
+                                       '("o2" "Sushi" 0 nil nil))))
+                  '("$p"))
+            (list "reactions"
+                  (list (mx-msg "$p" "react me"
+                                :reactions '((:key "👍" :count 1))))
+                  '("$p"))
+            (list "status and check"
+                  (list (mx-msg "$p" "seen msg" :edited t :pending t
+                                :read-check t :read-by '("@bob:hs")))
+                  '("$p"))))
+    (mx-check-block-contract (nth 0 case) (nth 1 case) (nth 2 case)))
 
   ;; ---- point commands on a multi-row block ----
 
@@ -490,6 +581,15 @@
                     (buffer-substring-no-properties
                      (line-beginning-position) (line-end-position))
                     "@  16:00 @ann:hs        the root")
+          (let ((old (elneo-room--block-bounds "$root"))
+                (new (elneo-room--msg-block-bounds "$root")))
+            (mx-check "thread: root block bounds and membership"
+                      (list new old
+                            (and new
+                                 (eq (char-after (1- (cdr new))) ?\n)
+                                 (mx-block-covered-p
+                                  (car new) (cdr new) "$root")))
+                      (list old old t)))
           (mx-check "point: copy resolves from the thread root block"
                     (mx-copy-at "the root" t)
                     (list :ok "the root")))

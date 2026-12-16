@@ -2647,9 +2647,8 @@ line and the per-message markers are the callers'."
   "Insert message plist MSG's status riders at point.
 The block starts at LINE-BEG.  The per-message marks ride after the
 body in this order: the trust mark, (edited), [pinned], the ⏱/✗
-send lifecycle; then the whole-block property, the thread tint and
-the read-dim/✓✓ pass take the block's span.  The trailing newline is
-the caller's."
+send lifecycle; then the thread tint and the read-dim/✓✓ pass take
+the block's span.  The trailing newline is the caller's."
   ;; Trust mark (encrypted rooms only, off by default): rides after
   ;; the body with the other per-message markers — the block span
   ;; and read-dim cover it, and re-renders keep it.
@@ -2673,13 +2672,6 @@ the caller's."
   (when (plist-get msg :send-failed)
     (insert (propertize " ✗ (R retry · K remove)"
                         'face 'elneo-room-send-failed)))
-  ;; Whole-block marker: event id and ts ride on the block's LAST
-  ;; line only, so `elneo-room--replace-message' cannot see where a
-  ;; multi-line body (hard newlines in a plain body, a rich body, a
-  ;; reply) starts.  This property covers the block from its first
-  ;; line and is what the walk up to the block's top keys on.
-  (put-text-property line-beg (point) 'elneo-room-msg-block
-                     (plist-get msg :event-id))
   ;; Thread reply tint (MSC3440): the whole block takes the thread
   ;; face under its own styling — and, with `elneo-room-thread-colors'
   ;; on, the thread's own faint hue.  This runs BEFORE the read-dim
@@ -2867,7 +2859,39 @@ append and replace sites in lock-step."
   ;; above (dates stay at column 0) nor the draft area below
   ;; (full-width input strip).
   (put-text-property block-beg (point)
-                     'wrap-prefix (elneo-room--wrap-prefix)))
+                     'wrap-prefix (elneo-room--wrap-prefix))
+  ;; The whole block carries its event id as block membership; the
+  ;; trailing newline and any poll/reaction rows are included.
+  (elneo-room--stamp-msg-block block-beg (point) event-id))
+
+(defun elneo-room--stamp-msg-block (beg end event-id)
+  "Mark BEG..END as the rendered block of EVENT-ID."
+  (put-text-property beg end 'elneo-room-msg-block event-id))
+
+(defun elneo-room--find-msg-block (event-id)
+  "First position whose `elneo-room-msg-block' equals EVENT-ID, or nil."
+  (when event-id
+    (save-excursion
+      (goto-char (point-min))
+      (let ((limit (point-max)))
+        (catch 'found
+          (while (< (point) limit)
+            (when (equal (get-text-property (point) 'elneo-room-msg-block)
+                         event-id)
+              (throw 'found (point)))
+            (let ((next (next-single-property-change
+                         (point) 'elneo-room-msg-block nil limit)))
+              (if (or (null next) (>= next limit))
+                  (throw 'found nil)
+                (goto-char next)))))))))
+
+(defun elneo-room--msg-block-bounds (event-id)
+  "Cons (BEG . END) of EVENT-ID's contiguous block membership, or nil."
+  (when-let* ((beg (elneo-room--find-msg-block event-id)))
+    (cons beg
+          (or (next-single-property-change
+               beg 'elneo-room-msg-block nil (point-max))
+              (point-max)))))
 
 (defun elneo-room--append-messages (messages)
   "Insert the message plists MESSAGES (oldest->newest) at point.
