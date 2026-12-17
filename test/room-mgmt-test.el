@@ -70,7 +70,7 @@ below read the cursor on every line of it."
       (insert "\n\n")
       (setq beg (point))
       (insert "Alice: one\ntwo\n")
-      (put-text-property beg (1- (point))
+      (put-text-property beg (point)
                          'elneo-room-msg-block "$a1")
       (save-excursion
         (goto-char beg)
@@ -86,7 +86,7 @@ below read the cursor on every line of it."
       (insert "↳ Alice: one")
       (put-text-property quote-beg (point) 'elneo-room-quote t)
       (insert "\n     a reply\n")
-      (put-text-property beg (1- (point))
+      (put-text-property beg (point)
                          'elneo-room-msg-block "$b1")
       (save-excursion
         (goto-char beg)
@@ -932,8 +932,8 @@ The same binding shape the `C-c ?' help window gives the render."
   ;; hand: room picks complete only in the interactive form.
 
   (let ((calls (mx--with-capture
-                (cl-letf (((symbol-function 'elneo-room--event-id-at)
-                           (lambda (_pos) "$e1")))
+                (cl-letf (((symbol-function 'elneo-room--event-id-at-point)
+                           (lambda () "$e1")))
                   (with-current-buffer (mx--room-buffer)
                     (puthash "$e1" (list :body "hello"
                                          :formatted-body "<b>hello</b>")
@@ -947,8 +947,8 @@ The same binding shape the `C-c ?' help window gives the render."
   (let ((src (make-temp-file "mx-forward-test")))
     (write-region "x" nil src nil :silent)
     (let ((calls (mx--with-capture
-                  (cl-letf (((symbol-function 'elneo-room--event-id-at)
-                             (lambda (_pos) "$m1"))
+                  (cl-letf (((symbol-function 'elneo-room--event-id-at-point)
+                             (lambda () "$m1"))
                             ((symbol-function 'elneo-download-media)
                              (lambda (_p _source _format cb _name)
                                (funcall cb "tp"
@@ -977,8 +977,8 @@ The same binding shape the `C-c ?' help window gives the render."
   (let ((src (make-temp-file "mx-forward-test")))
     (write-region "x" nil src nil :silent)
     (let ((calls (mx--with-capture
-                  (cl-letf (((symbol-function 'elneo-room--event-id-at)
-                             (lambda (_pos) "$m1"))
+                  (cl-letf (((symbol-function 'elneo-room--event-id-at-point)
+                             (lambda () "$m1"))
                             ((symbol-function 'elneo-download-media)
                              (lambda (_p _source _format cb _name)
                                (funcall cb "tp"
@@ -1531,10 +1531,8 @@ The same binding shape the `C-c ?' help window gives the render."
                        (string-search "Notifications:" text)) t)))
 
   ;; --- the point keys read the cursor through the shared resolver ---
-  ;; Only a block's last line carries the event id (the layout note in
-  ;; `elneo-room--append-messages'); the point commands must still
-  ;; answer on any line of a message — except a quote line, which
-  ;; stays the parent's ground.
+  ;; The point commands answer on every line of a message, including
+  ;; its quote line.
 
   (let ((room-buf (mx--msg-room)))
     (with-current-buffer room-buf
@@ -1570,13 +1568,13 @@ The same binding shape the `C-c ?' help window gives the render."
                 (condition-case err (elneo-room--d)
                   (user-error (error-message-string err)) (error :blew-up))
                 "Only your own messages can be deleted")
-      ;; A quote line resolves to nothing.
+      ;; A quote line belongs to the reply containing it.
       (goto-char (point-min))
       (search-forward "↳")
-      (mx-check "point keys: a quote line refuses with no message"
-                (condition-case err (elneo-room--c)
-                  (user-error (error-message-string err)) (error :blew-up))
-                "No message at point")
+      (let ((kill-ring nil) (kill-ring-yank-pointer nil))
+        (elneo-room--c)
+        (mx-check "point keys: c copies the reply from its quote line"
+                  (car kill-ring) "a reply"))
       ;; A true gap (the blank lines above the first block) too.
       (goto-char (point-min))
       (mx-check "point keys: a blank line refuses with no message"

@@ -7589,28 +7589,27 @@ under the cursor."
 
 (defun elneo-room--event-id-enclosing (pos)
   "The event id of the message block enclosing POS, or nil.
-Only a block's last line carries the event id (the layout note in
-`elneo-room--append-messages'); this reads the whole-block marker
-`elneo-room-msg-block' instead, so any line of a message answers.
-A quote line never resolves — the parent stays the parent."
+Reads the whole-block marker `elneo-room-msg-block', so any line of
+a message answers and synthetic quote/media/rich-image ids never
+shadow the message.  A block not registered in
+`elneo-room--seen' does not resolve."
   (let ((id (get-text-property pos 'elneo-room-msg-block)))
-    (and id
-         (not (get-text-property pos 'elneo-room-quote))
-         (gethash id elneo-room--seen)
-         id)))
+    (if id
+        (and (gethash id elneo-room--seen) id)
+      ;; Rows inserted after the block stamp (async captions, redrawn
+      ;; reaction lines) still carry the base event id.
+      (let ((raw (get-text-property pos 'elneo-room-event-id)))
+        (and raw
+             (not (get-text-property pos 'elneo-room-quote))
+             (gethash raw elneo-room--seen)
+             raw)))))
 
 (defun elneo-room--event-id-at-point ()
   "The event id of the message the cursor is on, or nil.
-The cursor's own spot first (`elneo-room--event-id-at'), one
-character back (a cursor right after a message counts as on it),
-then the enclosing block — so any line of a multi-line message
-answers.  Point commands read the cursor through this; the
-read-marker stays with the strict walker, where a cursor inside a
-message must not resolve to it, or reading it would mark it read."
-  (or (elneo-room--event-id-at (point))
-      (and (> (point) (point-min))
-           (elneo-room--event-id-at (1- (point))))
-      (elneo-room--event-id-enclosing (point))))
+Point commands resolve through the enclosing block, so any row of
+a message — header, quote, body, media, poll, reaction, status —
+answers.  The read-marker keeps its own strict walker."
+  (elneo-room--event-id-enclosing (point)))
 
 (defun elneo-room--event-before-point ()
   "Event id of the newest event entirely above point, or nil.

@@ -4,9 +4,7 @@
 ;; layout becomes style-driven.  They go through the same entry points
 ;; production uses — append/hooks/key commands — so the format engine
 ;; and block-property refactors can change internals without touching
-;; the expectations here.  The quote-line point commands are the one
-;; known exception: today a quote is a gap, and the layout work makes
-;; it belong to the containing message.
+;; the expectations here.
 ;;
 ;; Run: emacs -Q --batch -L lisp -l test/message-layout-test.el
 
@@ -112,6 +110,11 @@
     (if line-start
         (goto-char (line-beginning-position))
       (goto-char (match-beginning 0))))
+
+  (defun mx-message-id-at (needle &optional line-start)
+    "The message id resolved at NEEDLE."
+    (mx-goto needle line-start)
+    (elneo-room--event-id-at-point))
 
   (defun mx-copy-at (needle &optional line-start)
     "Copy the message at NEEDLE; return (:ok BODY) or (:error MSG)."
@@ -334,8 +337,8 @@
     (let ((buf (mx-room-with msgs)))
       (unwind-protect
           (with-current-buffer buf
-            ;; Header, body, poll, reaction and riders all belong to the
-            ;; reply; the quote is still a gap today.
+            ;; Header, quote, body, poll, reaction and riders all
+            ;; belong to the reply.
             (dolist (case (list (list "header" "Ann" t)
                                 (list "quote" "↳" nil)
                                 (list "body" "the reply" t)
@@ -348,26 +351,10 @@
                      (line-start (nth 2 case))
                      (copy (mx-copy-at needle line-start))
                      (reply (mx-reply-at needle line-start)))
-                (if (equal label "quote")
-                    (progn
-                      (mx-check (format "point: %s currently has no message (copy)"
-                                        label)
-                                (and (eq (car copy) :error)
-                                     (string-match-p "No message at point"
-                                                     (cadr copy))
-                                     t)
-                                t)
-                      (mx-check (format "point: %s currently has no message (reply)"
-                                        label)
-                                (and (eq (car reply) :error)
-                                     (string-match-p "No message at point"
-                                                     (cadr reply))
-                                     t)
-                                t))
-                  (mx-check (format "point: copy resolves from %s" label)
-                            copy (list :ok "the reply"))
-                  (mx-check (format "point: reply resolves from %s" label)
-                            reply (list :ok "$p"))))))
+                (mx-check (format "point: copy resolves from %s" label)
+                          copy (list :ok "the reply"))
+                (mx-check (format "point: reply resolves from %s" label)
+                          reply (list :ok "$p")))))
         (kill-buffer buf)))
 
     ;; Every message command goes through the same point resolution.
@@ -380,8 +367,17 @@
             (mx-check "key: react resolves from the body"
                       (mx-reactor-at "the reply" t)
                       (list :ok '("$p" "👍")))
+            (mx-check "key: react resolves from the quote"
+                      (mx-reactor-at "↳" nil)
+                      (list :ok '("$p" "👍")))
+            (mx-check "key: react resolves from the reaction row"
+                      (mx-reactor-at "👍" t)
+                      (list :ok '("$p" "👍")))
             (mx-check "key: pin resolves from the header"
                       (mx-pin-at "Ann" t)
+                      (list :ok "$p"))
+            (mx-check "key: pin resolves from the reaction row"
+                      (mx-pin-at "👍" t)
                       (list :ok "$p")))
           (kill-buffer buf)))
 
@@ -393,6 +389,15 @@
             (mx-goto "Ann" t)
             (call-interactively #'elneo-room--e)
             (mx-check "key: edit resolves from the header"
+                      elneo-room--edit-to "$p"))
+        (kill-buffer buf)))
+
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (mx-goto "↳" nil)
+            (call-interactively #'elneo-room--e)
+            (mx-check "key: edit resolves from the quote"
                       elneo-room--edit-to "$p"))
         (kill-buffer buf)))
 
@@ -413,6 +418,20 @@
     (let ((buf (mx-room-with msgs)))
       (unwind-protect
           (with-current-buffer buf
+            (let (redacted)
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                        ((symbol-function 'elneo-redact-message)
+                         (lambda (_profile _room id &rest _)
+                           (setq redacted id))))
+                (mx-goto "👍" t)
+                (call-interactively #'elneo-room--d))
+              (mx-check "key: delete resolves from the reaction row"
+                        redacted "$p")))
+        (kill-buffer buf)))
+
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
             (let (root)
               (cl-letf (((symbol-function 'elneo-thread-open)
                          (lambda (_profile _room root-id &rest _)
@@ -420,6 +439,19 @@
                 (mx-goto "the reply" t)
                 (call-interactively #'elneo-room--t))
               (mx-check "key: thread resolves from the body"
+                        root "$p")))
+        (kill-buffer buf)))
+
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (let (root)
+              (cl-letf (((symbol-function 'elneo-thread-open)
+                         (lambda (_profile _room root-id &rest _)
+                           (setq root root-id))))
+                (mx-goto "↳" nil)
+                (call-interactively #'elneo-room--t))
+              (mx-check "key: thread resolves from the quote"
                         root "$p")))
         (kill-buffer buf)))
 
@@ -435,6 +467,118 @@
               (mx-check "key: RET on a quote jumps to its parent"
                         target "$parent")))
         (kill-buffer buf))))
+
+  ;; ---- B2: block-wide resolution and synthetic ids ----
+
+  (let ((msgs
+         (list
+          (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                  :sender-name "Bob")
+          (mx-msg "$p" "the reply" :reply-to "$parent" :is-own t
+                  :reactions '((:key "👍" :count 1)) :edited t
+                  :read-check t :read-by '("@bob:hs")
+                  :poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                                 '("o2" "Sushi" 0 nil nil)))
+          (mx-msg "$after" "afterward"))))
+    (let ((buf (mx-room-with msgs)))
+      (unwind-protect
+          (with-current-buffer buf
+            (dolist (case (list (list "header" "Ann" t)
+                                (list "quote" "↳" nil)
+                                (list "body" "the reply" t)
+                                (list "poll" "Pizza" t)
+                                (list "reaction" "👍" t)
+                                (list "status" "(edited)" nil)
+                                (list "check" "✓✓" nil)))
+              (mx-check (format "resolve: %s row is the message" (car case))
+                        (mx-message-id-at (nth 1 case) (nth 2 case))
+                        "$p"))
+            (let ((bounds (elneo-room--msg-block-bounds "$p")))
+              (goto-char (1- (cdr bounds)))
+              (mx-check "resolve: the trailing newline is the message"
+                        (elneo-room--event-id-at-point)
+                        "$p")))
+        (kill-buffer buf))))
+
+  ;; An unregistered block (a placeholder without a seen entry) does not
+  ;; resolve.
+  (let ((buf (mx-room-with (list (mx-msg "$p" "hello")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (remhash "$p" elneo-room--seen)
+          (mx-check "resolve: an unregistered block does not resolve"
+                    (mx-message-id-at "hello" t)
+                    nil))
+      (kill-buffer buf)))
+
+  ;; The quote's synthetic image id must not shadow the reply; RET still
+  ;; jumps to the parent rather than resolving the message.
+  (let* ((parent (mx-msg "$parent" "pic.png" :msgtype "m.image"
+                         :media '((source (url . "mxc://h/p"))
+                                  (mimetype . "image/png")
+                                  (filename . "pic.png"))))
+         (reply (mx-msg "$p" "look" :reply-to "$parent"))
+         (buf (let ((elneo-room-reply-quote 'full))
+                (mx-room-with (list parent reply)))))
+    (unwind-protect
+        (with-current-buffer buf
+          (mx-goto "[image]" nil)
+          (mx-check "resolve: the quote image carries its synthetic id"
+                    (get-text-property (point) 'elneo-room-event-id)
+                    "$parent#quote")
+          (mx-check "resolve: the quote image row resolves the reply"
+                    (elneo-room--event-id-at-point)
+                    "$p")
+          (mx-check "resolve: copy on the quote image gets the reply"
+                    (mx-copy-at "[image]" nil)
+                    (list :ok "look"))
+          (let (target)
+            (cl-letf (((symbol-function 'elneo-room--jump-to-reply)
+                       (lambda (id) (setq target id))))
+              (mx-goto "[image]" nil)
+              (call-interactively #'elneo-room--ret))
+            (mx-check "resolve: RET on the quote image jumps to the parent"
+                      target "$parent")))
+      (kill-buffer buf)))
+
+  ;; A rich-body image placeholder carries `$id#imgN' but belongs to its
+  ;; message.
+  (when (fboundp 'libxml-parse-html-region)
+    (let ((buf (let ((elneo-room-load-embedded-images t))
+                 (mx-room-with
+                  (list (mx-msg "$p" "look"
+                                :formatted-body
+                                "<p>look <img src=\"mxc://h/i.png\"></p><p>after</p>"))))))
+      (unwind-protect
+          (with-current-buffer buf
+            (mx-goto "[image]" nil)
+            (mx-check "resolve: the rich image carries its synthetic id"
+                      (get-text-property (point) 'elneo-room-event-id)
+                      "$p#img1")
+            (mx-check "resolve: the rich image row resolves the message"
+                      (elneo-room--event-id-at-point)
+                      "$p")
+            (mx-check "resolve: copy on the rich image gets the message"
+                      (mx-copy-at "[image]" nil)
+                      (list :ok "look")))
+        (kill-buffer buf))))
+
+  ;; RET on media keeps the media path ahead of message resolution.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$p" "pic.png" :msgtype "m.image"
+                            :media '((source (url . "mxc://h/p"))
+                                     (mimetype . "image/png")
+                                     (filename . "pic.png")))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let (opened)
+            (cl-letf (((symbol-function 'elneo-room-open-media-at-point)
+                       (lambda () (interactive) (setq opened t))))
+              (mx-goto "[image: pic.png]" nil)
+              (call-interactively #'elneo-room--ret))
+            (mx-check "resolve: RET on media opens the media"
+                      opened t)))
+      (kill-buffer buf)))
 
   ;; ---- element-specific commands ----
 
