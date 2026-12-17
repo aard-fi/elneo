@@ -624,6 +624,7 @@
   (let ((msgs (list (mx-msg "$parent" "the parent" :sender "@bob:hs"
                             :sender-name "Bob")
                     (mx-msg "$p" "the reply" :reply-to "$parent"
+                            :edited t
                             :reactions '((:key "👍" :count 1))))))
     (let ((buf (mx-room-with msgs)))
       (unwind-protect
@@ -633,9 +634,46 @@
                       (mx-pending-read-at "Ann" t) "$parent")
             (mx-check "read: cursor inside the body is not read yet"
                       (mx-pending-read-at "the reply" t) "$parent")
+            (mx-check "read: cursor on a status rider past the body marks the reply"
+                      (mx-pending-read-at "(edited)") "$p")
             (mx-check "read: cursor past the body anchor marks the reply"
                       (mx-pending-read-at "👍" t) "$p"))
         (kill-buffer buf))))
+
+  ;; ---- read marker on a synthetic stacked block ----
+  ;;
+  ;; The format engine is not here yet, so build the block by hand:
+  ;; header above the body, status and reaction rows below it.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-read-style 'cursor)
+          (let ((beg (point)))
+            (insert "16:00 Ann        first body\n")
+            (put-text-property beg (point) 'elneo-room-msg-block "$first")
+            (put-text-property (1- (point)) (point)
+                               'elneo-room-body-anchor "$first"))
+          (let ((beg (point)))
+            (insert "16:01 Bob\n")
+            (insert "  stacked body")
+            (let ((anchor (point)))
+              (insert "\n")
+              (put-text-property anchor (1+ anchor)
+                                 'elneo-room-body-anchor "$stacked"))
+            (insert " (edited)\n")
+            (insert "    ‹ 👍 ×1\n")
+            (put-text-property beg (point)
+                               'elneo-room-msg-block "$stacked"))
+          (setq-local elneo-room--last-event-id "$stacked")
+          (mx-check "read: stacked header before the body is not read yet"
+                    (mx-pending-read-at "16:01 Bob" t) "$first")
+          (mx-check "read: stacked body is not read yet"
+                    (mx-pending-read-at "stacked body") "$first")
+          (mx-check "read: stacked status row past the body marks the message"
+                    (mx-pending-read-at " (edited)" t) "$stacked")
+          (mx-check "read: stacked reaction row past the body marks the message"
+                    (mx-pending-read-at "👍" t) "$stacked"))
+      (kill-buffer buf)))
 
   ;; ---- live updates through the public hooks ----
 

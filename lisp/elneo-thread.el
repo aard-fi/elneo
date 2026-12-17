@@ -296,9 +296,11 @@ placeholder (never registered: there is no id to reply to)."
               (start (point)))
           (plist-put msg :reply-to nil)
           (plist-put msg :thread-root nil)
-          (elneo-room--insert-message msg)
-          (elneo-room--stamp-msg-block start (point)
-                                       (plist-get msg :event-id))
+          (let ((body-anchor (elneo-room--insert-message msg)))
+            (elneo-room--stamp-msg-block start (point)
+                                         (plist-get msg :event-id))
+            (elneo-room--stamp-body-anchor body-anchor
+                                           (plist-get msg :event-id)))
           (elneo-room--tint-thread
            start (point)
            (when elneo-room-thread-colors

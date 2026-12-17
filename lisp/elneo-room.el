@@ -2707,7 +2707,8 @@ being an image; the video tag follows the preview, one line down.
 The body renders through `elneo-room--insert-body', the per-message
 markers through `elneo-room--insert-status-marks'; only the body
 line carries the event id and ts, laid by the caller per the
-property layout in `elneo-room--append-messages'."
+property layout in `elneo-room--append-messages'.  Returns the
+position just after the rendered body, for the read anchor."
   (let* ((line-beg (point))
          (ts (plist-get msg :ts))
          (sender (elneo-room--sender-name msg))
@@ -2761,9 +2762,10 @@ property layout in `elneo-room--append-messages'."
       (put-text-property line-beg (point) 'elneo-room-name-line t)
       (insert "\n")
       (insert (make-string (elneo-room--body-column) ?\s)))
-    (elneo-room--insert-body msg)
-    (elneo-room--insert-status-marks msg line-beg)
-    (insert "\n")))
+    (let ((body-end (progn (elneo-room--insert-body msg) (point))))
+      (elneo-room--insert-status-marks msg line-beg)
+      (insert "\n")
+      body-end)))
 
 (defun elneo-room--dim-faces (beg end)
   "Add `elneo-room-read' to every face between BEG and END.
@@ -2814,7 +2816,8 @@ inhibit binding."
                   (delq nil (list 'elneo-room-thread extra))))))
         (setq pos next)))))
 
-(defun elneo-room--stamp-message-block (event-id ts msg reactions block-beg)
+(defun elneo-room--stamp-message-block
+    (event-id ts msg reactions block-beg body-anchor)
   "Stamp the just-inserted message block with its layout properties.
 Point must sit exactly where `elneo-room--insert-message' left it
 — after the block's trailing newline — so the stamps and the poll
@@ -2823,10 +2826,11 @@ and TS key the block for the property walkers; MSG contributes
 :thread-root and :poll; REACTIONS is the resolved reaction value
 to lay out, or nil (the line is then skipped — append reads it
 from the wire entry, replace from the seen hash).  BLOCK-BEG is
-the start of the re-inserted block, for the wrap-prefix.  The
-property layout itself is the contract documented in
-`elneo-room--append-messages'; this hoist is what keeps the
-append and replace sites in lock-step."
+the start of the re-inserted block, for the wrap-prefix;
+BODY-ANCHOR is the position just after the rendered body, marked
+for read tracking.  The property layout itself is the contract
+documented in `elneo-room--append-messages'; this hoist is what
+keeps the append and replace sites in lock-step."
   ;; The buffer's text-property layout — the authoritative comment
   ;; lives in `elneo-room--append-messages'.  A block's last line
   ;; (for a reply, the indented body line) carries the event id over
@@ -2862,7 +2866,18 @@ append and replace sites in lock-step."
                      'wrap-prefix (elneo-room--wrap-prefix))
   ;; The whole block carries its event id as block membership; the
   ;; trailing newline and any poll/reaction rows are included.
-  (elneo-room--stamp-msg-block block-beg (point) event-id))
+  (elneo-room--stamp-msg-block block-beg (point) event-id)
+  (when body-anchor
+    (elneo-room--stamp-body-anchor body-anchor event-id)))
+
+(defun elneo-room--stamp-body-anchor (pos event-id)
+  "Mark POS as EVENT-ID's body anchor for read tracking.
+POS is the first character after the rendered body, so a cursor
+past it has read the message even while status, poll or reaction
+rows still follow."
+  (when (and pos (< pos (point-max)))
+    (put-text-property pos (1+ pos)
+                       'elneo-room-body-anchor event-id)))
 
 (defun elneo-room--stamp-msg-block (beg end event-id)
   "Mark BEG..END as the rendered block of EVENT-ID."
@@ -2927,27 +2942,26 @@ The caller positions point first."
                        (not (equal (elneo-room--day prev)
                                    (elneo-room--day ts))))
               (elneo-room--insert-day-separator ts)))
-          (let ((block-beg (point)))
-            (elneo-room--insert-message msg)
+          (let ((block-beg (point))
+                (body-anchor (elneo-room--insert-message msg)))
             ;; The buffer's text-property layout — the authoritative
             ;; comment; the other sites that mention gaps or the
             ;; trailing newline point here.  A block's last line
             ;; (for a reply, the indented body line) carries the
             ;; event id over the line and the ts over the line plus
             ;; its trailing newline (the next block's day-separator
-            ;; check reads the ts exactly there).  Everything above
-            ;; it — for a reply the time/name/quote line — carries
-            ;; neither and reads as a gap to the property walkers
-            ;; (read-marking, unread boundary, view restore), so a
-            ;; cursor there belongs to no message.  The event id is
-            ;; what those walkers and media replacement key on.
+            ;; check reads the ts exactly there).  The first
+            ;; character after the body carries
+            ;; `elneo-room-body-anchor' for read tracking, independent
+            ;; of the old event-id run.  The event id is what media
+            ;; replacement and older lookups key on.
             ;; Stampers laid through the shared hoist above — the
             ;; property-layout comment here is authoritative.
             (elneo-room--stamp-message-block
              event-id ts msg
              (and (hash-table-p elneo-room--reactions)
                   (plist-get msg :reactions))
-             block-beg)))))))
+             block-beg body-anchor)))))))
 
 (defun elneo-room--mark-history-readonly ()
   "Give all text before the draft area the `read-only' property.
@@ -6105,8 +6119,8 @@ The block is the message's last line (the indented body line for a
 reply or picture), the name line above it when there is one, and
 the reaction line below it when there is one.  MSG becomes the
 seen-table entry; properties are re-laid exactly where
-`elneo-room--append-messages' lays them, so the read-marker walker
-and day-separator logic keep working unchanged.
+`elneo-room--append-messages' lays them, so read tracking and
+day-separator logic keep working unchanged.
 
 With NEW-ID the block, the seen entry and MSG's `:event-id'
 re-key to it — the send lifecycle swaps a provisional id for the
@@ -6148,16 +6162,16 @@ re-keys to a fresh provisional id.  An event not rendered here
               (setq msg (elneo-anon--message msg elneo-room--room-id
                                              elneo-room--members)))
             (goto-char block-beg)
-            (elneo-room--insert-message msg)
-            ;; Props in the same order and places as
-            ;; `elneo-room--append-messages' — the layout comment
-            ;; there is authoritative; the shared block hoist keeps
-            ;; the two sites in lock-step.
-            (elneo-room--stamp-message-block
-             id ts msg
-             (and (hash-table-p elneo-room--reactions)
-                  (gethash id elneo-room--reactions))
-             block-beg)
+            (let ((body-anchor (elneo-room--insert-message msg)))
+              ;; Props in the same order and places as
+              ;; `elneo-room--append-messages' — the layout comment
+              ;; there is authoritative; the shared block hoist keeps
+              ;; the two sites in lock-step.
+              (elneo-room--stamp-message-block
+               id ts msg
+               (and (hash-table-p elneo-room--reactions)
+                    (gethash id elneo-room--reactions))
+               block-beg body-anchor))
             ;; A re-rendered media message re-inserted its placeholder;
             ;; a displayed buffer fetches the thumbnail now instead of
             ;; waiting for the next scroll pass.
@@ -7581,9 +7595,8 @@ default."
 (defun elneo-room--event-id-at (pos)
   "Event id at POS, or nil inside a reply's quote.
 Quotes carry a synthetic \"#quote\" id for the media pipeline and
-the parent's id as `elneo-room-reply-target' — the read-marker
-walker and point commands must never mistake either for the event
-under the cursor."
+the parent's id as `elneo-room-reply-target' — media lookups must
+never mistake either for the event under the cursor."
   (unless (get-text-property pos 'elneo-room-quote)
     (get-text-property pos 'elneo-room-event-id)))
 
@@ -7608,43 +7621,22 @@ shadow the message.  A block not registered in
   "The event id of the message the cursor is on, or nil.
 Point commands resolve through the enclosing block, so any row of
 a message — header, quote, body, media, poll, reaction, status —
-answers.  The read-marker keeps its own strict walker."
+answers.  Read tracking uses its own body anchor."
   (elneo-room--event-id-enclosing (point)))
 
 (defun elneo-room--event-before-point ()
-  "Event id of the newest event entirely above point, or nil.
-An event the cursor still sits inside does not count as read."
-  (let ((pos (point)) id)
-    ;; The character before point is the test, not point itself: at
-    ;; point-max Emacs reports the last character's rear-sticky
-    ;; property, which would wrongly treat the end of the buffer as
-    ;; "inside" the last event.
-    (when (and (> pos (point-min))
-               (elneo-room--event-id-at (1- pos)))
-      ;; Cursor inside an event's line: that event is not read, and
-      ;; the boundary moves to the start of its run.
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    ;; POS now sits in a gap, or at the start of an unread event's
-    ;; line (cursor on the line's first character, or the move
-    ;; above).  In the latter case skip that whole run first.
-    (when (elneo-room--event-id-at pos)
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    ;; A `previous-single-property-change' hop lands either on the
-    ;; END boundary of the previous event's run (id before POS) or
-    ;; on its START (id at POS); either way the run lies entirely
-    ;; below the boundary and is read.  Quote lines read as gaps
-    ;; (`elneo-room--event-id-at' is nil there — the layout comment
-    ;; in `elneo-room--append-messages') — with a synthetic
-    ;; media id in `full' style, the walk must land on the parent
-    ;; message's line, never on the quote.
-    (while (and (> pos (point-min))
-                (not (setq id (or (elneo-room--event-id-at (1- pos))
-                                  (elneo-room--event-id-at pos)))))
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    id))
+  "Event id of the newest message whose body anchor lies before point.
+The rendered body is marked by `elneo-room-body-anchor' on the first
+character after it.  A cursor in a header above the body or inside
+the body leaves that message unread; past the anchor it counts as
+read even with status, poll or reaction rows below."
+  (when (> (point) (point-min))
+    (or (get-text-property (1- (point)) 'elneo-room-body-anchor)
+        (let ((change (previous-single-property-change
+                       (point) 'elneo-room-body-anchor nil (point-min))))
+          (when (and change (> change (point-min)))
+            (get-text-property (1- change)
+                               'elneo-room-body-anchor))))))
 
 (defun elneo-room--maybe-mark-read (&optional window)
   "Record the read position, and send it once debounced.
