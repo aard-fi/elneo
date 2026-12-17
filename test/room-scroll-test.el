@@ -65,7 +65,7 @@
                                 'make-cursor-line-fully-visible buf)
                                w)
                       nil)
-            (goto-char (elneo-room--find-event "$m1"))
+            (goto-char (elneo-room--find-msg-block "$m1"))
             (set-window-point w (point))
             (mx-check "history lines keep the default reveal"
                       (funcall (buffer-local-value

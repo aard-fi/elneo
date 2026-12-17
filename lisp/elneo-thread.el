@@ -297,19 +297,14 @@ placeholder (never registered: there is no id to reply to)."
           (plist-put msg :reply-to nil)
           (plist-put msg :thread-root nil)
           (let ((body-anchor (elneo-room--insert-message msg)))
-            (elneo-room--stamp-msg-block start (point)
-                                         (plist-get msg :event-id))
-            (elneo-room--stamp-body-anchor body-anchor
-                                           (plist-get msg :event-id)))
+            (elneo-room--stamp-message-block
+             id (plist-get msg :ts) msg (plist-get msg :reactions)
+             start body-anchor))
           (elneo-room--tint-thread
            start (point)
            (when elneo-room-thread-colors
              ;; this view IS one thread; tint the pinned quote its hue
-             (elneo-room--thread-tint-face elneo-room--thread-root)))
-          (save-excursion
-            (put-text-property (line-beginning-position 0)
-                               (line-end-position 0)
-                               'elneo-room-event-id id)))
+             (elneo-room--thread-tint-face elneo-room--thread-root))))
       (insert (propertize "[thread root unavailable — replies follow]"
                           'face 'shadow) "\n"))
     (insert (propertize (make-string 42 ?─) 'face 'shadow) "\n")))
@@ -359,7 +354,7 @@ consumer handles room buffers, this one never calls it."
                    (hash-table-p elneo-room--reactions)
                    (gethash event-id elneo-room--seen))
           (puthash event-id entries elneo-room--reactions)
-          (when-let* ((pos (elneo-room--find-event event-id)))
+          (when-let* ((pos (elneo-room--find-body-line event-id)))
             (elneo-room--replace-reaction-line pos event-id entries)))))))
 
 (defun elneo-thread--on-edited (upd)

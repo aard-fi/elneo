@@ -102,6 +102,44 @@
                           t))))
         (kill-buffer buf))))
 
+  (defun mx-prop-count (prop value)
+    "Number of characters carrying PROP equal to VALUE."
+    (let ((n 0) (pos (point-min)))
+      (while (< pos (point-max))
+        (when (equal (get-text-property pos prop) value)
+          (setq n (1+ n)))
+        (setq pos (1+ pos)))
+      n))
+
+  (defun mx-text-count (text)
+    "Number of occurrences of TEXT in the buffer."
+    (save-excursion
+      (goto-char (point-min))
+      (let ((n 0))
+        (while (search-forward text nil t)
+          (setq n (1+ n)))
+        n)))
+
+  (defun mx-check-exact-stamp (label id &rest stale)
+    "Check ID's block is one exact stamp; each (PROP . VALUE) in STALE is gone."
+    (let* ((bounds (elneo-room--msg-block-bounds id))
+           (beg (and bounds (car bounds)))
+           (end (and bounds (cdr bounds)))
+           (anchor (elneo-room--find-body-anchor id)))
+      (mx-check (format "%s: %s is one exact block stamp" label id)
+                (list (and bounds t)
+                      (and bounds (equal bounds (elneo-room--block-bounds id)))
+                      (and bounds (eq (char-after (1- end)) ?\n))
+                      (and bounds (mx-block-covered-p beg end id))
+                      (and bounds (= (mx-prop-count 'elneo-room-msg-block id)
+                                     (- end beg)))
+                      (= (mx-prop-count 'elneo-room-body-anchor id) 1)
+                      (and anchor (>= anchor beg) (< anchor end)))
+                (list t t t t t t t))
+      (dolist (s stale)
+        (mx-check (format "%s: no stale %s %S" label (car s) (cdr s))
+                  (mx-prop-count (car s) (cdr s)) 0))))
+
   (defun mx-goto (needle &optional line-start)
     "Point at NEEDLE, or at the start of its line with LINE-START."
     (goto-char (point-min))
@@ -738,6 +776,191 @@
                     (list t t)))
       (kill-buffer buf)))
 
+  ;; ---- B4a: exact block replacement and re-keying ----
+
+  ;; Edit: a media reply becomes plain text; old media props and text go.
+  (let* ((parent (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                         :sender-name "Bob"))
+         (pic (mx-msg "$p" "pic.png" :msgtype "m.image"
+                      :reply-to "$parent"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png")
+                               (filename . "pic.png"))))
+         (buf (mx-room-with
+               (list parent pic (mx-msg "$after" "after")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((old-anchor (elneo-room--find-body-anchor "$p"))
+                (old-start (car (elneo-room--msg-block-bounds "$p"))))
+            (elneo-room--on-edited
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$p" :body "now text"
+                   :msgtype "m.text" :media nil))
+            (mx-check "b4a edit: old body and media text gone"
+                      (list (mx-text-count "[image: pic.png]")
+                            (and (string-search "now text" (buffer-string)) t))
+                      (list 0 t))
+            (mx-check "b4a edit: replacement starts where the block was"
+                      (car (elneo-room--msg-block-bounds "$p"))
+                      old-start)
+            (mx-check "b4a edit: old body anchor is not reused"
+                      (equal (get-text-property old-anchor
+                                                'elneo-room-body-anchor)
+                             "$p")
+                      nil)
+            (mx-check-exact-stamp
+             "b4a edit" "$p"
+             '(elneo-room-media t)
+             '(elneo-room-media-data t)
+             '(elneo-room-media-thumb t))
+            (mx-check-exact-stamp "b4a edit neighbor" "$after")))
+      (kill-buffer buf)))
+
+  ;; Redaction: a poll block is replaced by the marker; poll rows go.
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (buf (mx-room-with
+               (list (mx-msg "$before" "before")
+                     (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                             :poll poll)
+                     (mx-msg "$after" "after")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((elneo-room-redaction-history nil))
+            (elneo-room--on-redaction
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$p")))
+          (mx-check "b4a redaction: marker replaces the message"
+                    (list (mx-text-count "[redacted]")
+                          (mx-text-count "Pizza")
+                          (and (string-search "before" (buffer-string)) t)
+                          (and (string-search "after" (buffer-string)) t))
+                    (list 1 0 t t))
+          (mx-check-exact-stamp
+           "b4a redaction" "$p"
+           '(elneo-room-poll-line t))
+          (mx-check-exact-stamp "b4a redaction neighbor" "$before")
+          (mx-check-exact-stamp "b4a redaction neighbor" "$after"))
+      (kill-buffer buf)))
+
+  ;; Read-mark re-render moves the ✓✓ from one own message to the next.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$own1" "first own" :is-own t)
+                    (mx-msg "$own2" "second own" :is-own t
+                            :ts (+ mx-ts 60000))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-read-marks 'check)
+          (setq-local elneo-room--read-check-id nil)
+          (puthash "@bob:hs" (list :target-ts mx-ts)
+                   elneo-room--receipts)
+          (elneo-room--apply-read-marks)
+          (mx-check "b4a read mark: first own message gets the check"
+                    (list (mx-text-count "✓✓")
+                          (and (plist-get (gethash "$own1" elneo-room--seen)
+                                         :read-check)
+                               t))
+                    (list 1 t))
+          (mx-check-exact-stamp "b4a read mark" "$own1")
+          (mx-check-exact-stamp "b4a read mark" "$own2")
+          (puthash "@bob:hs" (list :target-ts (+ mx-ts 60000))
+                   elneo-room--receipts)
+          (elneo-room--apply-read-marks)
+          (mx-check "b4a read mark: check advances to the second message"
+                    (list (mx-text-count "✓✓")
+                          (plist-get (gethash "$own1" elneo-room--seen)
+                                     :read-check)
+                          (and (plist-get (gethash "$own2" elneo-room--seen)
+                                          :read-check)
+                               t))
+                    (list 1 nil t))
+          (mx-check-exact-stamp "b4a read mark advance" "$own1")
+          (mx-check-exact-stamp "b4a read mark advance" "$own2"))
+      (kill-buffer buf)))
+
+  ;; Send lifecycle: provisional stamp, ack re-key, failure, retry re-key.
+  (let ((buf (mx-room-with (list (mx-msg "$before" "before")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((elneo-accounts '(("mxtest" :user-id "@me:hs")))
+                (req 1))
+            (cl-letf (((symbol-function 'elneo-send-message)
+                       (lambda (&rest _) (cl-incf req))))
+              (elneo-room--insert-provisional "$~pending-1" "hello" nil nil)
+              (mx-check "b4a provisional: block rendered with ⏱"
+                        (and (string-search "hello ⏱" (buffer-string)) t)
+                        t)
+              (mx-check-exact-stamp "b4a provisional" "$~pending-1")
+              (mx-check-exact-stamp "b4a provisional neighbor" "$before")
+              (elneo-room--on-send-ack
+               '((@req . 1) (@ok . t) (event_id . "$real:1"))
+               "$~pending-1" nil "hello")
+              (mx-check "b4a ack: block now keyed by the real id"
+                        (list (mx-text-count "hello ⏱")
+                              (and (gethash "$real:1" elneo-room--seen) t)
+                              (gethash "$~pending-1" elneo-room--seen)
+                              elneo-room--last-event-id)
+                        (list 0 t nil "$real:1"))
+              (mx-check-exact-stamp
+               "b4a ack" "$real:1"
+               '(elneo-room-msg-block "$~pending-1")
+               '(elneo-room-event-id "$~pending-1")
+               '(elneo-room-body-anchor "$~pending-1"))
+              (mx-check-exact-stamp "b4a ack neighbor" "$before")
+              ;; Failure flips the same id in place.
+              (elneo-room--on-send-ack
+               '((@req . 1) (@ok . nil) (@error . "broken"))
+               "$real:1" nil "hello")
+              (mx-check "b4a failure: block shows the retry rider"
+                        (and (string-search "hello ✗ (R retry · K remove)"
+                                            (buffer-string))
+                             t)
+                        t)
+              (mx-check-exact-stamp "b4a failure" "$real:1")
+              ;; Retry re-keys to a fresh provisional id.
+              (goto-char (point-min))
+              (search-forward "hello")
+              (elneo-room--R)
+              (mx-check "b4a retry: old id gone, new pending id present"
+                        (list (gethash "$real:1" elneo-room--seen)
+                              (and (gethash "$~pending-2" elneo-room--seen) t)
+                              (and (string-search "hello ⏱" (buffer-string)) t))
+                        (list nil t t))
+              (mx-check-exact-stamp
+               "b4a retry" "$~pending-2"
+               '(elneo-room-msg-block "$real:1")
+               '(elneo-room-event-id "$real:1")
+               '(elneo-room-body-anchor "$real:1"))
+              (mx-check-exact-stamp "b4a retry neighbor" "$before"))))
+      (kill-buffer buf)))
+
+  ;; Delete/remove drops exactly one block and leaves its neighbors stamped.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$before" "before")
+                    (mx-msg "$p" "removed body")
+                    (mx-msg "$after" "after")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (elneo-room--remove-message "$p")
+          (mx-check "b4a remove: block text and seen entry gone"
+                    (list (mx-text-count "removed body")
+                          (gethash "$p" elneo-room--seen)
+                          (and (string-search "before" (buffer-string)) t)
+                          (and (string-search "after" (buffer-string)) t))
+                    (list 0 nil t t))
+          (mx-check "b4a remove: bounds and anchor lookups are nil"
+                    (list (elneo-room--msg-block-bounds "$p")
+                          (elneo-room--find-body-anchor "$p"))
+                    (list nil nil))
+          (mx-check "b4a remove: no stale block properties"
+                    (list (mx-prop-count 'elneo-room-msg-block "$p")
+                          (mx-prop-count 'elneo-room-event-id "$p")
+                          (mx-prop-count 'elneo-room-body-anchor "$p"))
+                    (list 0 0 0))
+          (mx-check-exact-stamp "b4a remove neighbor" "$before")
+          (mx-check-exact-stamp "b4a remove neighbor" "$after"))
+      (kill-buffer buf)))
+
   ;; ---- thread root through the public open path ----
 
   (let* ((page `((@ok . t)
@@ -771,7 +994,8 @@
                                  (eq (char-after (1- (cdr new))) ?\n)
                                  (mx-block-covered-p
                                   (car new) (cdr new) "$root")))
-                      (list old old t)))
+                      (list old old t))
+            (mx-check-exact-stamp "thread root" "$root"))
           (mx-check "point: copy resolves from the thread root block"
                     (mx-copy-at "the root" t)
                     (list :ok "the root")))

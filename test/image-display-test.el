@@ -186,16 +186,18 @@
   (defvar mx-end)
   (defun mx-placeholder (media-data name &optional caption)
     "Insert a placeholder at point and record its bounds."
-    (insert "before ")
-    (setq mx-beg (point))
-    (insert (propertize (format "[image: %s]" name)
-                        'elneo-room-media-thumb t
-                        'elneo-room-media-data media-data
-                        'elneo-room-media-name name
-                        'elneo-room-media-caption caption
-                        'elneo-room-event-id "$ev"))
-    (setq mx-end (point))
-    (insert " after"))
+    (let ((start (point)))
+      (insert "before ")
+      (setq mx-beg (point))
+      (insert (propertize (format "[image: %s]" name)
+                          'elneo-room-media-thumb t
+                          'elneo-room-media-data media-data
+                          'elneo-room-media-name name
+                          'elneo-room-media-caption caption
+                          'elneo-room-event-id "$ev"))
+      (setq mx-end (point))
+      (insert " after")
+      (put-text-property start (point) 'elneo-room-msg-block "$ev")))
 
   (defun mx-reset ()
     "Clear the scratch buffer for the next placeholder round.

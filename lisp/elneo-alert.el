@@ -27,7 +27,7 @@
 (require 'elneo-client)
 
 (declare-function elneo-room--buffer-for "elneo-room" (profile room-id))
-(declare-function elneo-room--find-event "elneo-room" (id))
+(declare-function elneo-room--find-body-anchor "elneo-room" (id))
 (declare-function elneo-room-bar-visible-p "elneo-room-bar" ())
 (declare-function elneo-room-jump-to-event "elneo-room"
                   (profile room-id event-id))
@@ -254,8 +254,8 @@ An alist mapping a profile name to a plist with any of these keys:
   (let ((buffer (elneo-alert--room-buffer profile room-id)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (when-let* ((pos (and (fboundp 'elneo-room--find-event)
-                              (elneo-room--find-event event-id))))
+        (when-let* ((pos (and (fboundp 'elneo-room--find-body-anchor)
+                              (elneo-room--find-body-anchor event-id))))
           (get-text-property pos 'elneo-room-ts))))))
 
 (defun elneo-alert--android-jump (profile room-id event-id)

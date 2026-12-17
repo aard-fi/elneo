@@ -7,9 +7,9 @@
 ;; height attribute, and the fetched image does not render inline
 ;; but on its own line under the message: the caption-line block
 ;; rule below the last body line, whole-block properties only when
-;; it lands mid-block (an event id there would hijack
-;; `find-event').  Sibling images keep sentence order despite
-;; out-of-order fetches.
+;; it lands mid-block (an event id there would sit before the
+;; message's body anchor).  Sibling images keep sentence order
+;; despite out-of-order fetches.
 ;;
 ;; Every image creation goes through stubs; the DOM checks run
 ;; only when batch Emacs has libxml.
@@ -150,9 +150,15 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
                         'elneo-room-event-id
                         (concat event-id "#img" (number-to-string index))))
     (setq mx-end (point))
-    (insert (propertize (concat line-suffix "\n")
+    (insert (propertize line-suffix
                         'elneo-room-event-id event-id
-                        'elneo-room-msg-block event-id)))
+                        'elneo-room-msg-block event-id))
+    (let ((anchor (point)))
+      (insert (propertize "\n"
+                          'elneo-room-event-id event-id
+                          'elneo-room-msg-block event-id))
+      (put-text-property anchor (1+ anchor)
+                         'elneo-room-body-anchor event-id)))
 
   (defvar mx-beg)
   (defvar mx-end)
@@ -195,8 +201,11 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
                      (text-property-any (point-min) (point-max)
                                        'elneo-room-media-thumb t)
                      nil)
-           (mx-check "put: find-event still lands on the body line"
-                     (elneo-room--find-event "$r1") 1)
+           (mx-check "put: the body anchor stays findable"
+                     (get-text-property
+                      (elneo-room--find-body-anchor "$r1")
+                      'elneo-room-body-anchor)
+                     "$r1")
            (mx-check "put: block-bounds covers the image line"
                      (let ((bounds (elneo-room--block-bounds "$r1")))
                        (and bounds
@@ -209,8 +218,8 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
       (kill-buffer buf)))
 
   ;; Mid-block: the placeholder sat on an earlier line of a
-  ;; wrapped rich body — no event id on the image line, or
-  ;; find-event would stop one line short.
+  ;; wrapped rich body — no event id on the image line, so the
+  ;; message id stays with the body line.
   (let ((buf (get-buffer-create "mx-rich-mid")))
     (unwind-protect
         (with-current-buffer buf
@@ -229,13 +238,21 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
            (setq mx-end (point))
            (insert (propertize "beta\n" 'elneo-room-msg-block "$r1"
                                'elneo-room-rich-block "$r1"))
-           (insert (propertize "gamma\n" 'elneo-room-msg-block "$r1"
+           (insert (propertize "gamma" 'elneo-room-msg-block "$r1"
                                'elneo-room-rich-block "$r1"
                                'elneo-room-event-id "$r1"))
+           (let ((anchor (point)))
+             (insert "\n")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-body-anchor "$r1")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-msg-block "$r1")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-rich-block "$r1"))
            (elneo-room--put-rich-image mx-beg mx-end "/cache/emote.png")
            (goto-char (point-min))
            (search-forward "[image]")
-           (mx-check "mid: no event id — find-event stays honest"
+           (mx-check "mid: no event id on the image line"
                      (get-text-property (match-beginning 0)
                                         'elneo-room-event-id)
                      nil)
@@ -243,12 +260,12 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
                      (get-text-property (match-beginning 0)
                                         'elneo-room-msg-block)
                      "$r1")
-           (mx-check "mid: find-event lands on the last body line"
-                     (elneo-room--find-event "$r1")
+           (mx-check "mid: body anchor stays on the last body line"
                      (save-excursion
-                       (goto-char (point-min))
-                       (search-forward "gamma")
-                       (match-beginning 0)))
+                       (goto-char (elneo-room--find-body-anchor "$r1"))
+                       (buffer-substring-no-properties
+                        (line-beginning-position) (line-end-position)))
+                     "gamma")
            (let ((bounds (elneo-room--block-bounds "$r1")))
              (mx-check "mid: the block spans the whole body"
                        (and bounds (= (car bounds) (point-min))
@@ -290,7 +307,7 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
   ;; Siblings on an earlier line of a wrapped body, out of order:
   ;; the img that follows in the sentence probes past its sibling's
   ;; already-landed line for the block — its line must not steal
-  ;; the block id find-event keys on.
+  ;; the block id the message lookups key on.
   (let ((buf (get-buffer-create "mx-rich-sib-mid")))
     (unwind-protect
         (with-current-buffer buf
@@ -318,9 +335,17 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
            (setq mx-end2 (point))
            (insert (propertize " tail\n" 'elneo-room-msg-block "$r1"
                                'elneo-room-rich-block "$r1"))
-           (insert (propertize "gamma\n" 'elneo-room-msg-block "$r1"
+           (insert (propertize "gamma" 'elneo-room-msg-block "$r1"
                                'elneo-room-rich-block "$r1"
                                'elneo-room-event-id "$r1"))
+           (let ((anchor (point)))
+             (insert "\n")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-body-anchor "$r1")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-msg-block "$r1")
+             (put-text-property anchor (1+ anchor)
+                                'elneo-room-rich-block "$r1"))
            ;; The second image lands first.
            (elneo-room--put-rich-image mx-beg2 mx-end2 "/cache/emote2.png")
            (elneo-room--put-rich-image mx-beg mx-end "/cache/emote1.png")
@@ -339,12 +364,12 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
                      (get-text-property (match-beginning 0)
                                         'elneo-room-event-id)
                      nil)
-           (mx-check "wrapped siblings: find-event lands on the body line"
-                     (elneo-room--find-event "$r1")
+           (mx-check "wrapped siblings: body anchor stays on the body line"
                      (save-excursion
-                       (goto-char (point-min))
-                       (search-forward "gamma")
-                       (match-beginning 0)))
+                       (goto-char (elneo-room--find-body-anchor "$r1"))
+                       (buffer-substring-no-properties
+                        (line-beginning-position) (line-end-position)))
+                     "gamma")
            (let ((bounds (elneo-room--block-bounds "$r1")))
              (mx-check "wrapped siblings: the block spans every line"
                        (and bounds (= (car bounds) (point-min))
