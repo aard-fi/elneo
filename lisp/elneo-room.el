@@ -1388,6 +1388,16 @@ width."
   "Columns available for quote text in LAYOUT."
   (max 20 (- (elneo-room--layout-width layout) 3)))
 
+(defun elneo-room--layout-at (pos)
+  "Layout stored at POS, or the classic layout when none is stored."
+  (or (get-text-property pos 'elneo-room-layout)
+      (elneo-room--layout-classic)))
+
+(defun elneo-room--stamp-layout (beg end layout)
+  "Record LAYOUT and its wrap-prefix over BEG..END."
+  (put-text-property beg end 'elneo-room-layout layout)
+  (put-text-property beg end 'wrap-prefix (elneo-room--layout-indent layout)))
+
 (defun elneo-room--body-column ()
   "Column where message bodies start (after time and sender).
 The avatar column, when `elneo-room-avatars' is on in this buffer,
@@ -1657,6 +1667,7 @@ the buffer's property layout (see
                        'elneo-room-media t
                        'elneo-room-media-thumb t
                        'elneo-room-media-data (plist-get parent :media)
+                       'elneo-room-layout layout
                        'elneo-room-event-id (concat reply-to "#quote"))
                       " ")
               (setq img-end (1- (point))))
@@ -1834,7 +1845,7 @@ POS identifies the row; its exact bounds come from the row property."
              (end (cdr row))
              (ts (get-text-property beg 'elneo-room-ts))
              (block-id (get-text-property beg 'elneo-room-msg-block))
-             (wrap (get-text-property beg 'wrap-prefix))
+             (layout (elneo-room--layout-at beg))
              (inhibit-read-only t))
         (save-excursion
           (goto-char beg)
@@ -1842,11 +1853,11 @@ POS identifies the row; its exact bounds come from the row property."
           (elneo-room--insert-reaction-line
            event-id ts
            (and (hash-table-p elneo-room--reactions)
-                (gethash event-id elneo-room--reactions)))
+                (gethash event-id elneo-room--reactions))
+           layout)
           (when block-id
             (elneo-room--stamp-msg-block beg (point) block-id))
-          (when wrap
-            (put-text-property beg (point) 'wrap-prefix wrap)))))))
+          (elneo-room--stamp-layout beg (point) layout))))))
 
 (defun elneo-room--reactions-arrived ()
   "Redraw this room buffer's reaction cells with arrived images.
@@ -1888,18 +1899,19 @@ looping."
             ;; the event-ids already drawn (see above).
             (goto-char (point-min)))))))))
 
-(defun elneo-room--insert-reaction-line (event-id ts entries)
+(defun elneo-room--insert-reaction-line (event-id ts entries &optional layout)
   "Insert the aggregated reaction line for EVENT-ID below point.
-TS is the target message's timestamp (day separators and read
-marking key on it).  The `‹' marker keeps reactions visually
-separate from emoji typed into message bodies; own keys render
-bold.  Image reactions render their sticker or, until it arrives,
-an `[image react]' tag; text keys show quoted and every count
-renders as a separate `×N' — see
+LAYOUT supplies the row indent.  TS is the target message's
+timestamp (day separators and read marking key on it).  The `‹'
+marker keeps reactions visually separate from emoji typed into
+message bodies; own keys render bold.  Image reactions render their
+sticker or, until it arrives, an `[image react]' tag; text keys
+show quoted and every count renders as a separate `×N' — see
 `elneo-room--reaction-entry-cell'."
   (let ((beg (point))
+        (layout (or layout (elneo-room--layout-classic)))
         (inhibit-read-only t))
-    (insert (make-string (elneo-room--body-column) ?\s))
+    (insert (elneo-room--layout-indent layout))
     (insert (propertize "‹ " 'face 'elneo-room-reaction))
     (when entries
       (insert (mapconcat #'elneo-room--reaction-entry-cell entries " ")))
@@ -1908,22 +1920,25 @@ renders as a separate `×N' — see
     ;; The ts and reaction-row properties cover the trailing newline
     ;; too — the row is a complete block row.
     (put-text-property beg (point) 'elneo-room-ts ts)
+    (put-text-property beg (point) 'elneo-room-layout layout)
     (put-text-property beg (point) 'elneo-room-reaction-line t)))
 
 (defun elneo-room--poll-vote-mark (own)
   "The per-option mark of an own/!own poll selection."
   (if own "☑" "☐"))
 
-(defun elneo-room--insert-poll-block (event-id ts poll)
+(defun elneo-room--insert-poll-block (event-id ts poll &optional layout)
   "Insert the option lines of the poll POLL (a plist, the
-`elneo-client--poll-plist' shape) below point.  TS is the poll
-start's timestamp.  Each option line carries `elneo-room-poll-line'
-(what the re-renderers and poll commands key on) and
-`elneo-room-poll-option' (the answer id the vote command sends);
-counts and the own marks come from the daemon's aggregate — an
-undisclosed running poll shows only the own marks.  The block ends
-with point after its last newline; a reaction line may follow."
+`elneo-client--poll-plist' shape) below point.  LAYOUT supplies the
+row indent.  TS is the poll start's timestamp.  Each option line
+carries `elneo-room-poll-line' (what the re-renderers and poll
+commands key on) and `elneo-room-poll-option' (the answer id the
+vote command sends); counts and the own marks come from the
+daemon's aggregate — an undisclosed running poll shows only the own
+marks.  The block ends with point after its last newline; a
+reaction line may follow."
   (let ((inhibit-read-only t)
+        (layout (or layout (elneo-room--layout-classic)))
         (ended (plist-get poll :ended))
         (multi (> (or (plist-get poll :max-selections) 1) 1)))
     (dolist (opt (plist-get poll :options))
@@ -1931,7 +1946,7 @@ with point after its last newline; a reaction line may follow."
              (own (plist-get opt :own))
              (count (plist-get opt :count))
              (beg (point))
-             (line (concat (make-string (elneo-room--body-column) ?\s)
+             (line (concat (elneo-room--layout-indent layout)
                            (elneo-room--poll-vote-mark own) " " text
                            (when (> (or count 0) 0) (format " (%d)" count)))))
         (insert (propertize line 'face (if own 'elneo-room-poll-own 'elneo-room-poll)))
@@ -1943,6 +1958,7 @@ with point after its last newline; a reaction line may follow."
         (put-text-property beg (1- (point)) 'elneo-room-poll-line t)
         (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
         (put-text-property beg (point) 'elneo-room-ts ts)
+        (put-text-property beg (point) 'elneo-room-layout layout)
         (put-text-property beg (line-end-position) 'elneo-room-poll-option
                            (plist-get opt :id))
         ;; A count carries the voter list only when the aggregate
@@ -1958,7 +1974,8 @@ with point after its last newline; a reaction line may follow."
         (insert "\n")
         (put-text-property beg (1- (point)) 'elneo-room-poll-line t)
         (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
-        (put-text-property beg (point) 'elneo-room-ts ts)))))
+        (put-text-property beg (point) 'elneo-room-ts ts)
+        (put-text-property beg (point) 'elneo-room-layout layout)))))
 
 ;;; Rich (HTML) bodies
 
@@ -2161,6 +2178,7 @@ bodies produce) as one block."
                            'elneo-room-media-height
                            (elneo-room--rich-image-height
                             (cdr (assq 'height spec)))
+                           'elneo-room-layout layout
                            'elneo-room-event-id
                            (concat event-id "#img" (number-to-string n)))
              ;; Not loadable (or an http(s) URL: never fetch those):
@@ -2612,6 +2630,7 @@ at the body column."
              'elneo-room-media-data media
              'elneo-room-media-name (elneo-room--media-name media)
              'elneo-room-media-caption body
+             'elneo-room-layout layout
              'elneo-room-event-id event-id))
     (insert "\n"
             (elneo-room--layout-indent layout)
@@ -2624,6 +2643,7 @@ at the body column."
              'elneo-room-media t
              'elneo-room-media-data media
              'elneo-room-media-name (elneo-room--media-name media)
+             'elneo-room-layout layout
              'elneo-room-event-id event-id))))
 
 (defun elneo-room--insert-body (msg &optional layout)
@@ -2691,6 +2711,7 @@ name line and the per-message markers are the callers'."
                  'elneo-room-media-data media
                  'elneo-room-media-name (elneo-room--media-name media)
                  'elneo-room-media-caption body
+                 'elneo-room-layout layout
                  'elneo-room-event-id event-id)))
              ((and (string= msgtype "m.audio") media (alist-get 'voice media))
               ;; Voice note (MSC3245): waveform bars plus duration,
@@ -2965,16 +2986,15 @@ keeps the append and replace sites in lock-step."
     ;; whole-line properties.  The poll block sits between the two —
     ;; under the body, above the reaction line.
     (when (plist-get msg :poll)
-      (elneo-room--insert-poll-block event-id ts (plist-get msg :poll)))
+      (elneo-room--insert-poll-block event-id ts (plist-get msg :poll) layout))
     (when reactions
-      (elneo-room--insert-reaction-line event-id ts reactions))
+      (elneo-room--insert-reaction-line event-id ts reactions layout))
     ;; Soft-wrapped continuation lines indent to the body column —
     ;; same column as the hard newlines and the reaction line.  Covers
     ;; the whole block from its first line, but not the day separator
     ;; above (dates stay at column 0) nor the draft area below
     ;; (full-width input strip).
-    (put-text-property block-beg (point)
-                       'wrap-prefix (elneo-room--layout-indent layout))
+    (elneo-room--stamp-layout block-beg (point) layout)
     ;; The whole block carries its event id as block membership; the
     ;; trailing newline and any poll/reaction rows are included.
     (elneo-room--stamp-msg-block block-beg (point) event-id)
@@ -3094,8 +3114,11 @@ The caller positions point first."
             ;; character after the body carries
             ;; `elneo-room-body-anchor' for read tracking.  Block
             ;; bounds come from `elneo-room-msg-block', stamped over
-            ;; the whole block and its trailing newline.  Stampers
-            ;; live in the shared helper below.
+            ;; the whole block and its trailing newline.  The block's
+            ;; `elneo-room-layout' travels with it so updates and
+            ;; async callbacks reuse the rendered layout rather than
+            ;; current globals.  Stampers live in the shared helper
+            ;; below.
             (elneo-room--stamp-message-block
              event-id ts msg
              (and (hash-table-p elneo-room--reactions)
@@ -5994,18 +6017,19 @@ of the block."
                                 (get-text-property (car row)
                                                    'elneo-room-msg-block))
                            (and block event-id)))
-             (wrap (and row (get-text-property (car row) 'wrap-prefix)))
+             (layout (elneo-room--layout-at
+                      (or (and row (car row))
+                          (and block (car block)))))
              (inhibit-read-only t))
         (save-excursion
           (when row
             (delete-region (car row) (cdr row)))
           (when entries
             (goto-char insert-at)
-            (elneo-room--insert-reaction-line event-id ts entries)
+            (elneo-room--insert-reaction-line event-id ts entries layout)
             (when block-id
               (elneo-room--stamp-msg-block insert-at (point) block-id))
-            (put-text-property insert-at (point) 'wrap-prefix
-                               (or wrap (elneo-room--wrap-prefix)))))))))
+            (elneo-room--stamp-layout insert-at (point) layout)))))))
 
 (defun elneo-room--on-reactions-update (upd)
   "Reactions-update hook: rewrite the target's reaction line in place.
@@ -6221,7 +6245,7 @@ re-keys to a fresh provisional id.  An event not rendered here
   (let ((bounds (elneo-room--msg-block-bounds event-id)))
     (when bounds
       (let* ((id (or new-id event-id))
-             (layout (elneo-room--layout-classic))
+             (layout (elneo-room--layout-at (car bounds)))
              (inhibit-read-only t))
         (save-excursion
           (goto-char (car bounds))
@@ -8049,6 +8073,7 @@ without it) is a no-op."
                   (video (elneo-room--video-media-p
                           (get-text-property beg 'elneo-room-media-data)))
                   (caption (get-text-property beg 'elneo-room-media-caption))
+                  (layout (elneo-room--layout-at beg))
                   (block-id (or (get-text-property beg 'elneo-room-msg-block)
                                 (get-text-property
                                  beg 'elneo-room-media-base-id)
@@ -8063,22 +8088,25 @@ without it) is a no-op."
                          (if video "[video unavailable]" "[image unavailable]")
                          'face 'shadow 'read-only t
                          'elneo-room-event-id event-id))
-                (elneo-room--insert-media-caption caption event-id)
+                (elneo-room--insert-media-caption caption event-id layout)
                 (when block-id
-                  (elneo-room--stamp-msg-block beg (point) block-id))))))))))
+                  (elneo-room--stamp-msg-block beg (point) block-id))
+                (elneo-room--stamp-layout beg (point) layout)))))))))
 
-(defun elneo-room--insert-media-caption (caption event-id)
+(defun elneo-room--insert-media-caption (caption event-id &optional layout)
   "Insert CAPTION on its own line under a just-inserted media cell,
-indented to the body column and linkified like a plain body.
+indented to LAYOUT's body column and linkified like a plain body.
 EVENT-ID rides on the whole run so the caption stays associated
 with its media for element lookups."
-  (when (> (length caption) 0)
-    (insert
-     (propertize
-      (concat "\n" (make-string (elneo-room--body-column) ?\s)
-              (elneo-room--indent-newlines
-               (elneo-room--linkify-string caption)))
-      'elneo-room-event-id event-id))))
+  (let ((layout (or layout (elneo-room--layout-classic))))
+    (when (> (length caption) 0)
+      (insert
+       (propertize
+        (concat "\n" (elneo-room--layout-indent layout)
+                (elneo-room--layout-indent-newlines
+                 (elneo-room--linkify-string caption) layout))
+        'elneo-room-event-id event-id
+        'elneo-room-layout layout)))))
 
 (defun elneo-room--media-display-image (file max-width max-height)
   "The image object for FILE bounded by MAX-WIDTH/MAX-HEIGHT, or nil.
@@ -8132,6 +8160,7 @@ that key on the message id."
          (base-id (get-text-property beg 'elneo-room-media-base-id))
          (index (get-text-property beg 'elneo-room-media-index))
          (height (get-text-property beg 'elneo-room-media-height))
+         (layout (elneo-room--layout-at beg))
          ;; The image exists before the delete: a create failure must
          ;; not strand a deleted placeholder.
          (img (elneo-room--media-display-image
@@ -8178,7 +8207,7 @@ that key on the message id."
                               (get-text-property below
                                                  'elneo-room-rich-block))
                           base-id))))
-        (insert "\n" (make-string (elneo-room--body-column) ?\s))
+        (insert "\n" (elneo-room--layout-indent layout))
         (if img
             (insert-image
              img
@@ -8204,7 +8233,8 @@ that key on the message id."
                            'elneo-room-media-index index)
         (unless mid-block
           (put-text-property line-beg (point)
-                             'elneo-room-event-id base-id))))))
+                             'elneo-room-event-id base-id))
+        (elneo-room--stamp-layout line-beg (point) layout)))))
 
 (defun elneo-room--put-image (beg end file event-id)
   "Replace BEG..END with the image stored at FILE.
@@ -8242,6 +8272,7 @@ block."
          (img (elneo-room--media-display-image file 320 240))
          (block-id (or (get-text-property beg 'elneo-room-msg-block)
                        event-id))
+         (layout (elneo-room--layout-at beg))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)
@@ -8258,15 +8289,16 @@ block."
                                           'elneo-room-media-name name
                                           'read-only t))
             (insert " ")
-            (elneo-room--insert-media-caption caption event-id))
+            (elneo-room--insert-media-caption caption event-id layout))
         (let ((kind (if video "video" "image")))
           (insert (apply #'propertize
                          (if name (format "[%s: %s]" kind name)
                            (format "[%s]" kind))
                          (elneo-room--degrade-props media name event-id)))
-          (elneo-room--insert-media-caption caption event-id)))
+          (elneo-room--insert-media-caption caption event-id layout)))
       (when block-id
-        (elneo-room--stamp-msg-block beg (point) block-id)))))
+        (elneo-room--stamp-msg-block beg (point) block-id))
+      (elneo-room--stamp-layout beg (point) layout))))
 
 ;;; Downloaded files
 

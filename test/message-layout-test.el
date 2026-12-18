@@ -75,6 +75,18 @@
         (elneo-room--reset-input-area ""))
       buf))
 
+  (defun mx-layout-block (msg layout &optional reactions)
+    "Insert MSG with LAYOUT at point and stamp it as one block.
+Returns the body anchor."
+    (puthash (plist-get msg :event-id) msg elneo-room--seen)
+    (let* ((start (point))
+           (anchor (elneo-room--insert-message msg layout))
+           (inhibit-read-only t))
+      (elneo-room--stamp-message-block
+       (plist-get msg :event-id) (plist-get msg :ts) msg reactions
+       start anchor layout)
+      anchor))
+
   (defun mx-block-covered-p (beg end id)
     "Non-nil when every character in BEG..END belongs to ID's block."
     (let ((pos beg))
@@ -391,6 +403,159 @@
                                   (not (string-prefix-p " " line)))
                                 lines)
                       t)))
+      (kill-buffer buf)))
+
+  ;; ---- L3: extras and async rows take the block's layout ----
+
+  (defun mx-line-with (text)
+    "Buffer line containing TEXT, without properties."
+    (save-excursion
+      (goto-char (point-min))
+      (search-forward text)
+      (buffer-substring-no-properties
+       (line-beginning-position) (line-end-position))))
+
+  (let* ((layout (elneo-room--make-layout 4 70))
+         (msg (mx-msg "$p" "react me"
+                      :reactions '((:key "👍" :count 1))))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-layout-block msg layout '((:key "👍" :count 1)))
+          (mx-check "l3 reaction: initial row uses the block layout"
+                    (mx-line-with "‹") "    ‹ 👍")
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :reactions '((:key "❤" :count 2))))
+          (mx-check "l3 reaction update: row keeps the block layout"
+                    (mx-line-with "‹") "    ‹ ❤ ×2")
+          (let ((row (save-excursion
+                       (goto-char (point-min))
+                       (search-forward "‹")
+                       (line-beginning-position))))
+            (mx-check "l3 reaction update: row keeps layout and wrap-prefix"
+                      (list (equal (get-text-property row 'elneo-room-layout)
+                                   layout)
+                            (get-text-property row 'wrap-prefix))
+                      (list t "    "))))
+      (kill-buffer buf)))
+
+  (let* ((layout (elneo-room--make-layout 4 70))
+         (old-poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                            '("o2" "Sushi" 0 nil nil)))
+         (new-poll (mx-poll (list "o1" "Pasta" 3 t '("@a:hs" "@b:hs" "@me:hs"))
+                            '("o2" "Sushi" 0 nil nil)))
+         (msg (mx-msg "$p" "Lunch?" :msgtype "m.poll.start" :poll old-poll))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-layout-block msg layout)
+          (mx-check "l3 poll: option rows use the block layout"
+                    (mx-line-with "Pizza") "    ☑ Pizza (1)")
+          (elneo-room--on-poll-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :poll new-poll))
+          (mx-check "l3 poll update: option rows keep the block layout"
+                    (mx-line-with "Pasta") "    ☑ Pasta (3)")
+          (let ((bounds (elneo-room--msg-block-bounds "$p")))
+            (mx-check "l3 poll update: block keeps layout and wrap-prefix"
+                      (list (and bounds
+                                 (equal (get-text-property
+                                         (car bounds) 'elneo-room-layout)
+                                        layout))
+                            (and bounds
+                                 (get-text-property
+                                  (car bounds) 'wrap-prefix)))
+                      (list t "    "))))
+      (kill-buffer buf)))
+
+  ;; Status riders and the read check stay on the layout-indented body
+  ;; line of a block-form message.
+  (let* ((layout (elneo-room--make-layout 4 70))
+         (msg (mx-msg "$pic" "pic.png" :msgtype "m.image"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png"))
+                      :edited t :read-check t))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-layout-block msg layout)
+          (mx-check "l3 status/check: riders follow the layout-indented body"
+                    (mx-line-with "[image") 
+                    "    [image: pic.png] (edited) ✓✓"))
+      (kill-buffer buf)))
+
+  (let* ((layout (elneo-room--make-layout 4 70))
+         (media '((source (url . "mxc://h/p"))
+                  (mimetype . "image/png")
+                  (filename . "pic.png")))
+         (msg (mx-msg "$pic" "caption here" :msgtype "m.image" :media media))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-layout-block msg layout)
+          (cl-letf (((symbol-function 'elneo--image-for-display)
+                     (lambda (path) path))
+                    ((symbol-function 'create-image)
+                     (lambda (&rest _) '(fake-image)))
+                    ((symbol-function 'insert-image)
+                     (lambda (_img string &rest _) (insert string)))
+                    ((symbol-function 'default-font-height)
+                     (lambda () 24)))
+            (elneo-room--on-media
+             buf "$pic" '((@ok . t) (path . "/cache/png"))))
+          (mx-check "l3 media callback: caption uses the block layout"
+                    (mx-line-with "caption here") "    caption here")
+          (let ((pos (save-excursion
+                       (goto-char (point-min))
+                       (search-forward "caption here")
+                       (match-beginning 0))))
+            (mx-check "l3 media callback: caption keeps layout and wrap-prefix"
+                      (list (equal (get-text-property pos 'elneo-room-layout)
+                                   layout)
+                            (get-text-property pos 'wrap-prefix))
+                      (list t "    "))))
+      (kill-buffer buf)))
+
+  (let* ((layout (elneo-room--make-layout 4 70))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (let ((elneo-room-load-embedded-images t))
+            (elneo-room--insert-rich-body
+             (mx-msg "$rich" "text"
+                     :formatted-body
+                     "<p>head <img src=\"mxc://hs/e\"> tail</p>")
+             layout))
+          (goto-char (point-min))
+          (search-forward "[image]")
+          (let ((beg (match-beginning 0))
+                (end (match-end 0)))
+            (cl-letf (((symbol-function 'elneo--image-for-display)
+                       (lambda (path) path))
+                      ((symbol-function 'create-image)
+                       (lambda (&rest _) '(fake-image)))
+                      ((symbol-function 'insert-image)
+                       (lambda (_img string &rest _) (insert string)))
+                      ((symbol-function 'default-font-height)
+                       (lambda () 24)))
+              (elneo-room--put-rich-image beg end "/cache/emote.png")))
+          (mx-check "l3 rich-image callback: image line uses the block layout"
+                    (mx-line-with "[image]") "    [image]")
+          (let ((pos (save-excursion
+                       (goto-char (point-min))
+                       (search-forward "[image]")
+                       (match-beginning 0))))
+            (mx-check "l3 rich-image callback: line keeps layout and wrap-prefix"
+                      (list (equal (get-text-property pos 'elneo-room-layout)
+                                   layout)
+                            (get-text-property pos 'wrap-prefix))
+                      (list t "    "))))
       (kill-buffer buf)))
 
   ;; ---- classic rendering ----
@@ -1368,7 +1533,13 @@
                                  (mx-block-covered-p
                                   (car new) (cdr new) "$root")))
                       (list old old t))
-            (mx-check-exact-stamp "thread root" "$root"))
+            (mx-check-exact-stamp "thread root" "$root")
+            (mx-check "thread: root block carries its layout"
+                      (and new
+                           (equal (get-text-property
+                                   (car new) 'elneo-room-layout)
+                                  (elneo-room--layout-classic)))
+                      t))
           (mx-check "point: copy resolves from the thread root block"
                     (mx-copy-at "the root" t)
                     (list :ok "the root")))
