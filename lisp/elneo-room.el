@@ -1338,13 +1338,63 @@ Emacs has no theme-change hook; `load-theme'/`enable-theme'/
 (defconst elneo-room--avatar-width 2
   "Columns of the avatar cell (before its trailing space).")
 
+(defun elneo-room--make-layout (column available)
+  "Return a layout value with the body at COLUMN in AVAILABLE columns.
+The value is a plist holding :column, :width, the indent/wrap-prefix
+string in :indent, and :available."
+  (list :column column
+        :width (- available column)
+        :indent (make-string column ?\s)
+        :available available))
+
+(cl-defun elneo-room--layout-classic
+    (&key (avatars elneo-room-avatars)
+          (sender-width elneo-room-sender-width)
+          (window-width (or (window-body-width
+                             (get-buffer-window (current-buffer) t))
+                            80)))
+  "Return the classic layout value for this buffer.
+AVATARS, SENDER-WIDTH and WINDOW-WIDTH default to the buffer's
+`elneo-room-avatars', `elneo-room-sender-width' and window body
+width."
+  (elneo-room--make-layout
+   (+ (if avatars (1+ elneo-room--avatar-width) 0)
+      elneo-room--ts-width sender-width 1)
+   window-width))
+
+(defun elneo-room--layout-column (layout)
+  "Body start column of LAYOUT."
+  (plist-get layout :column))
+
+(defun elneo-room--layout-width (layout)
+  "Content columns available at the body column in LAYOUT."
+  (plist-get layout :width))
+
+(defun elneo-room--layout-indent (layout)
+  "Spaces string used for hard indents and `wrap-prefix' in LAYOUT."
+  (plist-get layout :indent))
+
+(defun elneo-room--layout-available (layout)
+  "Total columns available to a block in LAYOUT."
+  (plist-get layout :available))
+
+(defun elneo-room--layout-indent-newlines (text layout)
+  "TEXT with hard newlines indented to LAYOUT's body column."
+  (replace-regexp-in-string
+   "\n" (concat "\n" (elneo-room--layout-indent layout))
+   text))
+
+(defun elneo-room--layout-quote-width (layout)
+  "Columns available for quote text in LAYOUT."
+  (max 20 (- (elneo-room--layout-width layout) 3)))
+
 (defun elneo-room--body-column ()
   "Column where message bodies start (after time and sender).
 The avatar column, when `elneo-room-avatars' is on in this buffer,
 shifts the whole layout right accordingly — hard newlines, soft-wrap
-continuations and reply/image second lines all line up with it."
-  (+ (if elneo-room-avatars (1+ elneo-room--avatar-width) 0)
-     elneo-room--ts-width elneo-room-sender-width 1))
+continuations and reply/image second lines all line up with it.
+Compatibility wrapper around `elneo-room--layout-classic'."
+  (elneo-room--layout-column (elneo-room--layout-classic)))
 
 (defun elneo-room--pad-to-width (text width)
   "TEXT padded with spaces to display WIDTH columns.
@@ -1358,9 +1408,8 @@ per character) would misalign the body column."
 Soft-wrapped continuation lines indent via the message block's
 `wrap-prefix'; this lines up the hard newlines a sender typed the
 same way."
-  (replace-regexp-in-string
-   "\n" (concat "\n" (make-string (elneo-room--body-column) ?\s))
-   text))
+  (elneo-room--layout-indent-newlines
+   text (elneo-room--layout-classic)))
 
 (defun elneo-room--indent-region-newlines (beg end)
   "Indent the hard newlines between BEG and END to the body column.
@@ -1379,7 +1428,7 @@ marker)."
   "The `wrap-prefix' string for message blocks: body-column spaces.
 Soft-wrapped continuation lines render with it; the first line is
 never prefixed, and the draft area keeps the full window width."
-  (make-string (elneo-room--body-column) ?\s))
+  (elneo-room--layout-indent (elneo-room--layout-classic)))
 
 ;;; Sender avatars
 
@@ -1528,13 +1577,11 @@ Media messages become a bare type tag; bodies collapse to one line."
   "Display columns available for content at the body column.
 The window's body width (80 when the buffer is not displayed) minus
 the body indent; callers floor it to taste."
-  (- (or (window-body-width (get-buffer-window (current-buffer) t))
-         80)
-     (elneo-room--body-column)))
+  (elneo-room--layout-width (elneo-room--layout-classic)))
 
 (defun elneo-room--quote-width ()
   "Columns available for quote text after the indent and marker."
-  (max 20 (- (elneo-room--body-width) 3)))
+  (elneo-room--layout-quote-width (elneo-room--layout-classic)))
 
 (defvar-local elneo-room--members nil
   "Buffer-local: cached member roster of this room.

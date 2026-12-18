@@ -220,6 +220,78 @@
       (elneo-room--maybe-mark-read))
     elneo-room--read-pending-id)
 
+  ;; ---- L1: layout context ----
+
+  ;; The classic constructor computes today's geometry from avatars,
+  ;; sender width and window width; pure helpers read the layout.
+  (let ((on (elneo-room--layout-classic
+             :avatars t :sender-width 10 :window-width 60))
+        (off (elneo-room--layout-classic
+              :avatars nil :sender-width 10 :window-width 60))
+        (custom (elneo-room--make-layout 0 80)))
+    (mx-check "l1 classic: explicit avatars on"
+              (list (elneo-room--layout-column on)
+                    (elneo-room--layout-width on)
+                    (elneo-room--layout-indent on)
+                    (elneo-room--layout-available on))
+              (list 20 40 (make-string 20 ?\s) 60))
+    (mx-check "l1 classic: explicit avatars off"
+              (list (elneo-room--layout-column off)
+                    (elneo-room--layout-width off)
+                    (elneo-room--layout-indent off)
+                    (elneo-room--layout-available off))
+              (list 17 43 (make-string 17 ?\s) 60))
+    (mx-check "l1 layout: column-0 full-width context"
+              (list (elneo-room--layout-column custom)
+                    (elneo-room--layout-width custom)
+                    (elneo-room--layout-indent custom)
+                    (elneo-room--layout-available custom))
+              (list 0 80 "" 80))
+    (mx-check "l1 layout: hard newlines indent to its column"
+              (elneo-room--layout-indent-newlines "one\ntwo" custom)
+              "one\ntwo")
+    (mx-check "l1 layout: quote width floors at 20"
+              (list (elneo-room--layout-quote-width custom)
+                    (elneo-room--layout-quote-width
+                     (elneo-room--make-layout 0 23)))
+              (list 77 20)))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-sender-width 14)
+          (cl-letf (((symbol-function 'get-buffer-window)
+                     (lambda (&rest _) 'win))
+                    ((symbol-function 'window-body-width)
+                     (lambda (_) 100)))
+            (dolist (avatars '(t nil))
+              (setq-local elneo-room-avatars avatars)
+              (let ((layout (elneo-room--layout-classic)))
+                (mx-check (format "l1 classic: default, avatars %S" avatars)
+                          (list (elneo-room--layout-column layout)
+                                (elneo-room--layout-width layout)
+                                (elneo-room--layout-indent layout)
+                                (elneo-room--layout-available layout))
+                          (list (if avatars 24 21)
+                                (if avatars 76 79)
+                                (make-string (if avatars 24 21) ?\s)
+                                100))
+                (mx-check (format "l1 classic: matches old helpers, avatars %S"
+                                  avatars)
+                          (list (= (elneo-room--layout-column layout)
+                                   (elneo-room--body-column))
+                                (= (elneo-room--layout-width layout)
+                                   (elneo-room--body-width))
+                                (equal (elneo-room--layout-indent layout)
+                                       (elneo-room--wrap-prefix))
+                                (= (elneo-room--layout-quote-width layout)
+                                   (elneo-room--quote-width))
+                                (equal (elneo-room--layout-indent-newlines
+                                        "one\ntwo" layout)
+                                       (elneo-room--indent-newlines "one\ntwo")))
+                          (list t t t t t))))))
+      (kill-buffer buf)))
+
   ;; ---- classic rendering ----
   ;;
   ;; These pin what the default style draws today.  They deliberately use
