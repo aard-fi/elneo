@@ -292,6 +292,107 @@
                           (list t t t t t))))))
       (kill-buffer buf)))
 
+  ;; ---- L2: body and quote rendering take the layout ----
+
+  ;; A synthetic column-0 / full-width context: no hard-newline
+  ;; indent, and its own content width.  The prefix still renders as
+  ;; classic until the format engine, but every body/quote geometry
+  ;; must come from the passed layout, not the global column.
+  (let* ((layout (elneo-room--make-layout 0 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (elneo-room--insert-message (mx-msg "$ml" "one\ntwo") layout)
+          (let ((lines (split-string
+                        (buffer-substring-no-properties (point-min) (point-max))
+                        "\n")))
+            (mx-check "l2 plain body: hard newline uses the layout indent"
+                      (cadr lines)
+                      "two")))
+      (kill-buffer buf)))
+
+  (let* ((layout (elneo-room--make-layout 0 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (let* ((msg (mx-msg "$pic" "pic.png" :msgtype "m.image"
+                              :media '((source (url . "mxc://h/p"))
+                                       (mimetype . "image/png"))))
+                 (start (point))
+                 (anchor (elneo-room--insert-message msg layout))
+                 (inhibit-read-only t))
+            (elneo-room--stamp-message-block
+             "$pic" mx-ts msg nil start anchor layout)
+            (mx-check "l2 block: wrap-prefix uses the layout indent"
+                      (get-text-property start 'wrap-prefix)
+                      "")
+            (let ((lines (split-string
+                          (buffer-substring-no-properties (point-min) (point-max))
+                          "\n")))
+              (mx-check "l2 picture: second line uses the layout indent"
+                        (cadr lines)
+                        "[image: pic.png]"))))
+      (kill-buffer buf)))
+
+  (let* ((layout (elneo-room--make-layout 0 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (let* ((msg (mx-msg "$vid" "clip.mp4" :msgtype "m.video"
+                              :media '((mimetype . "video/mp4")
+                                       (thumb_source . "mxc://h/t")
+                                       (filename . "clip.mp4")))))
+            (elneo-room--insert-message msg layout)
+            (let ((lines (split-string
+                          (buffer-substring-no-properties (point-min) (point-max))
+                          "\n")))
+              (mx-check "l2 video preview: preview and tag use the layout indent"
+                        (list (nth 1 lines) (nth 2 lines))
+                        '("[video: clip.mp4]" "[video: clip.mp4]")))))
+      (kill-buffer buf)))
+
+  ;; Quote padding and truncation both follow the passed context.
+  (let* ((layout (elneo-room--make-layout 4 23))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (let ((parent (mx-msg "$parent" (make-string 40 ?x)
+                                :sender "@bob:hs" :sender-name "Bob")))
+            (puthash "$parent" parent elneo-room--seen)
+            (elneo-room--insert-quote "$parent" layout)
+            (mx-check "l2 quote: padding and width use the layout"
+                      (buffer-substring-no-properties (point-min) (point-max))
+                      (concat "    ↳ Bob: " (make-string 19 ?x) "…"))))
+      (kill-buffer buf)))
+
+  ;; Rich bodies wrap to the layout width and indent hard newlines to
+  ;; its column.  A width of 20 forces a wrap where the global width
+  ;; would not, and column 0 leaves wrapped lines flush left.
+  (let* ((layout (elneo-room--make-layout 0 20))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (elneo-room--insert-rich-body
+           (mx-msg "$rich" "aaaa bbbb cccc dddd eeee"
+                   :formatted-body "<p>aaaa bbbb cccc dddd eeee</p>")
+           layout)
+          (let* ((text (buffer-substring-no-properties
+                        (point-min) (point-max)))
+                 (lines (split-string text "\n")))
+            (mx-check "l2 rich: content wraps to the layout width"
+                      (> (length lines) 1)
+                      t)
+            (mx-check "l2 rich: wrapped lines use the layout indent"
+                      (cl-every (lambda (line)
+                                  (not (string-prefix-p " " line)))
+                                lines)
+                      t)))
+      (kill-buffer buf)))
+
   ;; ---- classic rendering ----
   ;;
   ;; These pin what the default style draws today.  They deliberately use

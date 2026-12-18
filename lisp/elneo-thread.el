@@ -293,13 +293,14 @@ placeholder (never registered: there is no id to reply to)."
     (insert (propertize (make-string 42 ?─) 'face 'shadow) "\n")
     (if root
         (let ((msg (copy-sequence root))
-              (start (point)))
+              (start (point))
+              (layout (elneo-room--layout-classic)))
           (plist-put msg :reply-to nil)
           (plist-put msg :thread-root nil)
-          (let ((body-anchor (elneo-room--insert-message msg)))
+          (let ((body-anchor (elneo-room--insert-message msg layout)))
             (elneo-room--stamp-message-block
              id (plist-get msg :ts) msg (plist-get msg :reactions)
-             start body-anchor))
+             start body-anchor layout))
           (elneo-room--tint-thread
            start (point)
            (when elneo-room-thread-colors
