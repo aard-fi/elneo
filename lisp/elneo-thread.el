@@ -16,7 +16,7 @@
 
 (require 'elneo-room)
 
-(declare-function elneo-room--replace-reaction-line "elneo-room" (pos event-id entries))
+(declare-function elneo-room--replace-reaction-line "elneo-room" (event-id entries))
 
 (defconst elneo-thread-page-size 50
   "Thread entries per page (the room buffer's page size).")
@@ -354,8 +354,8 @@ consumer handles room buffers, this one never calls it."
                    (hash-table-p elneo-room--reactions)
                    (gethash event-id elneo-room--seen))
           (puthash event-id entries elneo-room--reactions)
-          (when-let* ((pos (elneo-room--find-body-line event-id)))
-            (elneo-room--replace-reaction-line pos event-id entries)))))))
+          (when (elneo-room--msg-block-bounds event-id)
+            (elneo-room--replace-reaction-line event-id entries)))))))
 
 (defun elneo-thread--on-edited (upd)
   "Edited-update hook: re-render the edited reply inside thread views."

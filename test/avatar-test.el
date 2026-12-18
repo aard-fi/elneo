@@ -145,6 +145,12 @@
                               line-beg 'elneo-room-avatar-image)
                              t)
                         t)
+              (mx-check "replacement keeps the block membership"
+                        (get-text-property line-beg 'elneo-room-msg-block)
+                        "$m1")
+              (mx-check "replacement keeps the cell read-only"
+                        (get-text-property line-beg 'read-only)
+                        t)
               ;; idempotent: a second pass does not re-replace
               (mx-with-display
                (elneo-room--replace-avatar-placeholders))

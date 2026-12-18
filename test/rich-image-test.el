@@ -193,6 +193,9 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
                      (get-text-property (match-beginning 0)
                                         'elneo-room-rich-image)
                      t)
+           (mx-check "put: the image line is read-only"
+                     (get-text-property (match-beginning 0) 'read-only)
+                     t)
            (mx-check "put: the media stays openable"
                      (get-text-property (match-beginning 0)
                                         'elneo-room-media-index)
@@ -403,10 +406,50 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
           (mx-check "degrade: the line joins the block"
                     (get-text-property (match-beginning 0)
                                        'elneo-room-event-id)
-                    "$r1"))
+                    "$r1")
+          (mx-check "degrade: the image line is read-only"
+                    (get-text-property (match-beginning 0) 'read-only)
+                    t))
       (kill-buffer buf)))
 
   ;; ---- on-media routes a rich placeholder to the rich path.
+
+  ;; A successful fetch inserts the image line with block membership;
+  ;; a second callback for the same gone placeholder is a no-op.
+  (let ((buf (get-buffer-create "mx-rich-ok")))
+    (unwind-protect
+        (with-current-buffer buf
+          (mx-with-display-stubs
+            (erase-buffer)
+            (mx-rich-span "head " "tail" "$r1" 1)
+            (elneo-room--on-media buf "$r1#img1"
+                                  '((@ok . t) (path . "/cache/emote.png")))
+            (goto-char (point-min))
+            (search-forward "[image]")
+            (let ((pos (match-beginning 0)))
+              (mx-check "ok: the image line is whole-block"
+                        (get-text-property pos 'elneo-room-msg-block)
+                        "$r1")
+              (mx-check "ok: the image line is read-only"
+                        (get-text-property pos 'read-only) t)
+              (mx-check "ok: the image line is a rich image"
+                        (list (get-text-property pos 'elneo-room-rich-block)
+                              (get-text-property pos 'elneo-room-rich-image)
+                              (get-text-property pos 'elneo-room-media-index))
+                        (list "$r1" t 1))
+              (let ((bounds (elneo-room--msg-block-bounds "$r1")))
+                (mx-check "ok: the block bounds cover the image line"
+                          (and bounds
+                               (= (car bounds) (point-min))
+                               (= (cdr bounds) (point-max)))
+                          t)))
+            (let ((before (buffer-string)))
+              (elneo-room--on-media buf "$r1#img1"
+                                    '((@ok . t)
+                                      (path . "/cache/emote.png")))
+              (mx-check "ok: a stale callback changes nothing"
+                        (buffer-string) before))))
+      (kill-buffer buf)))
 
   ;; A failed fetch keeps the existing behavior: an inline marker.
   (let ((buf (get-buffer-create "mx-rich-fail")))
@@ -423,7 +466,14 @@ line; the span records its bounds in `mx-beg'/`mx-end'."
           (mx-check "fail: the marker keeps the synthetic id"
                     (get-text-property (match-beginning 0)
                                        'elneo-room-event-id)
-                    "$r1#img1"))
+                    "$r1#img1")
+          (mx-check "fail: the marker joins the block"
+                    (get-text-property (match-beginning 0)
+                                       'elneo-room-msg-block)
+                    "$r1")
+          (mx-check "fail: the marker is read-only"
+                    (get-text-property (match-beginning 0) 'read-only)
+                    t))
       (kill-buffer buf)))
 
   (message "rich-image: %d passed, %d failed" pass fail)

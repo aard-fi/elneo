@@ -1085,13 +1085,15 @@ content; invalidate so the next (re-)entry fetches fresh history."
 
 (defun elneo-room--insert-day-separator (ts)
   "Insert a day separator for local date of millisecond timestamp TS."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (beg (point)))
     ;; Only the date itself carries the face — the blank line before it
     ;; must stay unpropertized so no face attribute ever shows there.
     (insert "\n"
             (propertize (elneo-room--day ts)
                         'face 'elneo-room-day-separator)
-            "\n")))
+            "\n")
+    (put-text-property beg (point) 'read-only t)))
 
 (defun elneo-room--sender-name (msg)
   "Display name for message plist MSG."
@@ -1453,16 +1455,23 @@ so neither the window view nor any position after it can shift."
                                pos 'elneo-room-avatar-src nil limit)
                               limit))
               ;; The src property covers exactly the placeholder cell;
-              ;; replace it with the equally wide image cell and keep
-              ;; the property, so a later pass skips it.  delete-region
-              ;; leaves point wherever it was — insert back at the
-              ;; cell, not at point.
-              (delete-region pos (+ pos elneo-room--avatar-width))
-              (save-excursion
-                (goto-char pos)
-                (insert (propertize img 'elneo-room-avatar-image t
-                                    'elneo-room-avatar-src mxc
-                                    'read-only t)))
+              ;; replace it with the equally wide image cell and carry
+              ;; the block membership and wrap prefix across.  delete-
+              ;; region leaves point wherever it was — insert back at
+              ;; the cell, not at point.
+              (let ((block-id (get-text-property pos 'elneo-room-msg-block))
+                    (wrap (get-text-property pos 'wrap-prefix))
+                    (end (+ pos elneo-room--avatar-width)))
+                (delete-region pos end)
+                (save-excursion
+                  (goto-char pos)
+                  (insert (propertize img 'elneo-room-avatar-image t
+                                      'elneo-room-avatar-src mxc
+                                      'read-only t))
+                  (when block-id
+                    (put-text-property pos end 'elneo-room-msg-block block-id))
+                  (when wrap
+                    (put-text-property pos end 'wrap-prefix wrap))))
               (setq pos (+ pos elneo-room--avatar-width)))))))))
 
 (defun elneo-room--strip-reply-fallback (body)
@@ -1731,18 +1740,63 @@ colliding with its own count.  Keys render inert — see
                             (format " ×%d" count)))
                   'face face))))
 
+(defun elneo-room--reaction-row-bounds (event-id)
+  "Cons (BEG . END) of EVENT-ID's reaction row, or nil.
+The row is located by `elneo-room-reaction-line' inside EVENT-ID's
+block; without block membership it falls back to an event-id scan."
+  (let* ((block (elneo-room--msg-block-bounds event-id))
+         (limit (or (and block (cdr block)) (point-max)))
+         (pos (or (and block (car block)) (point-min)))
+         found)
+    (while (and (< pos limit) (not found))
+      (if (and (get-text-property pos 'elneo-room-reaction-line)
+               (or block
+                   (equal (get-text-property pos 'elneo-room-event-id)
+                          event-id)))
+          (setq found pos)
+        (setq pos (or (next-single-property-change
+                       pos 'elneo-room-reaction-line nil limit)
+                      limit))))
+    (when found
+      (let* ((run-end (elneo-room--property-run-end
+                       found 'elneo-room-reaction-line
+                       (get-text-property found 'elneo-room-reaction-line)))
+             (line-end (save-excursion
+                         (goto-char found)
+                         (line-end-position)))
+             (line-bound (if (< line-end (point-max))
+                             (1+ line-end)
+                           line-end))
+             (end (min run-end line-bound)))
+        ;; Rows may stop before the newline; include it.
+        (when (and (< end (point-max))
+                   (eq (char-after end) ?\n))
+          (setq end (1+ end)))
+        (cons found end)))))
+
 (defun elneo-room--redraw-reaction-line (pos)
-  "Redraw the reaction line starting at POS from the room's reactions table."
-  (let ((inhibit-read-only t)
-        (event-id (get-text-property pos 'elneo-room-event-id))
-        (ts (get-text-property pos 'elneo-room-ts)))
-    (goto-char pos)
-    (delete-region (line-beginning-position)
-                   (min (point-max) (1+ (line-end-position))))
-    (elneo-room--insert-reaction-line
-     event-id ts
-     (and (hash-table-p elneo-room--reactions)
-          (gethash event-id elneo-room--reactions)))))
+  "Redraw the reaction row at POS from the room's reactions table.
+POS identifies the row; its exact bounds come from the row property."
+  (let* ((event-id (get-text-property pos 'elneo-room-event-id))
+         (row (and event-id (elneo-room--reaction-row-bounds event-id))))
+    (when row
+      (let* ((beg (car row))
+             (end (cdr row))
+             (ts (get-text-property beg 'elneo-room-ts))
+             (block-id (get-text-property beg 'elneo-room-msg-block))
+             (wrap (get-text-property beg 'wrap-prefix))
+             (inhibit-read-only t))
+        (save-excursion
+          (goto-char beg)
+          (delete-region beg end)
+          (elneo-room--insert-reaction-line
+           event-id ts
+           (and (hash-table-p elneo-room--reactions)
+                (gethash event-id elneo-room--reactions)))
+          (when block-id
+            (elneo-room--stamp-msg-block beg (point) block-id))
+          (when wrap
+            (put-text-property beg (point) 'wrap-prefix wrap)))))))
 
 (defun elneo-room--reactions-arrived ()
   "Redraw this room buffer's reaction cells with arrived images.
@@ -1801,10 +1855,10 @@ renders as a separate `×N' — see
       (insert (mapconcat #'elneo-room--reaction-entry-cell entries " ")))
     (insert "\n")
     (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
-    ;; The ts covers the trailing newline too — same property layout
-    ;; as the message lines (see `elneo-room--append-messages').
+    ;; The ts and reaction-row properties cover the trailing newline
+    ;; too — the row is a complete block row.
     (put-text-property beg (point) 'elneo-room-ts ts)
-    (put-text-property beg (1- (point)) 'elneo-room-reaction-line t)))
+    (put-text-property beg (point) 'elneo-room-reaction-line t)))
 
 (defun elneo-room--poll-vote-mark (own)
   "The per-option mark of an own/!own poll selection."
@@ -2877,8 +2931,9 @@ rows still follow."
                        'elneo-room-body-anchor event-id)))
 
 (defun elneo-room--stamp-msg-block (beg end event-id)
-  "Mark BEG..END as the rendered block of EVENT-ID."
-  (put-text-property beg end 'elneo-room-msg-block event-id))
+  "Mark BEG..END as the rendered read-only block of EVENT-ID."
+  (put-text-property beg end 'elneo-room-msg-block event-id)
+  (put-text-property beg end 'read-only t))
 
 (defun elneo-room--find-property-value (prop value)
   "First position whose PROP equals VALUE, or nil.
@@ -2897,6 +2952,17 @@ string event ids need."
                 (throw 'found nil)
               (goto-char next))))))))
 
+(defun elneo-room--property-run-end (pos prop value)
+  "End of the contiguous PROP=VALUE run starting at POS.
+Like `next-single-property-change', but merges adjacent runs whose
+values are `equal' rather than `eq' — string event ids need it."
+  (let ((limit (point-max)))
+    (while (and (< pos limit)
+                (equal (get-text-property pos prop) value))
+      (setq pos (or (next-single-property-change pos prop nil limit)
+                    limit)))
+    pos))
+
 (defun elneo-room--find-msg-block (event-id)
   "First position whose `elneo-room-msg-block' equals EVENT-ID, or nil."
   (when event-id
@@ -2905,17 +2971,8 @@ string event ids need."
 (defun elneo-room--msg-block-bounds (event-id)
   "Cons (BEG . END) of EVENT-ID's contiguous block membership, or nil."
   (when-let* ((beg (elneo-room--find-msg-block event-id)))
-    (let ((limit (point-max))
-          (pos beg))
-      ;; `next-single-property-change' stops at equal-but-not-eq
-      ;; strings; merge adjacent runs by value.
-      (while (and (< pos limit)
-                  (equal (get-text-property pos 'elneo-room-msg-block)
-                         event-id))
-        (setq pos (or (next-single-property-change
-                       pos 'elneo-room-msg-block nil limit)
-                      limit)))
-      (cons beg pos))))
+    (cons beg (elneo-room--property-run-end
+               beg 'elneo-room-msg-block event-id))))
 
 (defun elneo-room--find-body-anchor (event-id)
   "Position of EVENT-ID's body anchor, or nil.
@@ -5855,29 +5912,39 @@ filter on :thread-root); a thread view has its own consumer."
 
 ;;; Live reaction updates
 
-(defun elneo-room--replace-reaction-line (pos event-id entries)
-  "At POS (the message line), swap the reaction line in place.
-Deletes the reaction line directly following the message line, if
-any, then reinserts the full refreshed list — nil ENTRIES leave no
-line behind (the daemon sends the complete list; empty means the
-line goes away)."
-  (let ((inhibit-read-only t)
-        (block-id (get-text-property pos 'elneo-room-msg-block)))
-    (save-excursion
-      (goto-char pos)
-      (let ((msg-end (line-end-position))
-            (ts (get-text-property (point) 'elneo-room-ts)))
-        (when (get-text-property (min (point-max) (1+ msg-end))
-                                 'elneo-room-reaction-line)
-          (goto-char (1+ msg-end))
-          (delete-region (point)
-                         (min (point-max) (1+ (line-end-position)))))
-        (when entries
-          (goto-char (1+ msg-end))
-          (let ((beg (point)))
+(defun elneo-room--replace-reaction-line (event-id entries)
+  "Replace EVENT-ID's reaction row inside its block.
+Deletes the existing row, found by `elneo-room-reaction-line' within
+the target block, and reinserts the full list — nil ENTRIES leave no
+row behind.  Without an existing row the new row lands at the end
+of the block."
+  (let* ((block (elneo-room--msg-block-bounds event-id))
+         (row (elneo-room--reaction-row-bounds event-id))
+         (insert-at (if row (car row) (and block (cdr block)))))
+    (when insert-at
+      (let* ((ts (or (and row (get-text-property (car row) 'elneo-room-ts))
+                     (plist-get (and (hash-table-p elneo-room--seen)
+                                     (gethash event-id elneo-room--seen))
+                                :ts)
+                     (when-let* ((anchor
+                                  (elneo-room--find-body-anchor event-id)))
+                       (get-text-property anchor 'elneo-room-ts))))
+             (block-id (or (and row
+                                (get-text-property (car row)
+                                                   'elneo-room-msg-block))
+                           (and block event-id)))
+             (wrap (and row (get-text-property (car row) 'wrap-prefix)))
+             (inhibit-read-only t))
+        (save-excursion
+          (when row
+            (delete-region (car row) (cdr row)))
+          (when entries
+            (goto-char insert-at)
             (elneo-room--insert-reaction-line event-id ts entries)
             (when block-id
-              (elneo-room--stamp-msg-block beg (point) block-id))))))))
+              (elneo-room--stamp-msg-block insert-at (point) block-id))
+            (put-text-property insert-at (point) 'wrap-prefix
+                               (or wrap (elneo-room--wrap-prefix)))))))))
 
 (defun elneo-room--on-reactions-update (upd)
   "Reactions-update hook: rewrite the target's reaction line in place.
@@ -5893,8 +5960,8 @@ means the line goes away."
                (hash-table-p (buffer-local-value 'elneo-room--reactions buffer)))
       (with-current-buffer buffer
         (puthash event-id entries elneo-room--reactions)
-        (when-let* ((pos (elneo-room--find-body-line event-id)))
-          (elneo-room--replace-reaction-line pos event-id entries))))
+        (when (elneo-room--msg-block-bounds event-id)
+          (elneo-room--replace-reaction-line event-id entries))))
     ;; Pass-over: the reaction's own id advances the read marker
     ;; when a window follows the live end, whether or not this
     ;; session renders the target at all.
@@ -6100,7 +6167,7 @@ re-keys to a fresh provisional id.  An event not rendered here
                  (block-end (cdr bounds))
                  (ts (or (plist-get msg :ts)
                          (when-let* ((anchor
-                                     (elneo-room--find-body-anchor event-id)))
+                                      (elneo-room--find-body-anchor event-id)))
                            (get-text-property anchor 'elneo-room-ts)))))
             ;; A stale in-flight fetch would block a re-rendered media
             ;; placeholder; the quote's and rich body images' synthetic
@@ -7867,26 +7934,40 @@ file's magic bytes."
         (setq pos (next-single-property-change
                    pos 'elneo-room-media-thumb nil hi))))))
 
+(defun elneo-room--find-media-placeholder (event-id)
+  "First unfetched media placeholder position for EVENT-ID, or nil.
+A placeholder is identified by its own `elneo-room-media-thumb' and
+synthetic or base event id properties, not by a surrounding run."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((limit (point-max)))
+      (catch 'found
+        (while (< (point) limit)
+          (if (and (get-text-property (point) 'elneo-room-media-thumb)
+                   (equal (get-text-property (point) 'elneo-room-event-id)
+                          event-id))
+              (throw 'found (point))
+            ;; Step to the next change in either property: adjacent
+            ;; placeholders keep `thumb' t contiguous but change id.
+            (let ((next (min (or (next-single-property-change
+                                  (point) 'elneo-room-media-thumb
+                                  nil limit)
+                                 limit)
+                             (or (next-single-property-change
+                                  (point) 'elneo-room-event-id nil limit)
+                                 limit))))
+              (goto-char (if (<= next (point)) limit next)))))))))
+
 (defun elneo-room--on-media (buffer event-id event)
-  "Replace the placeholder for EVENT-ID in BUFFER with fetched media."
+  "Replace the placeholder for EVENT-ID in BUFFER with fetched media.
+The placeholder is located by its own properties; a callback whose
+placeholder is gone (already filled, or its block re-rendered
+without it) is a no-op."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (hash-table-p elneo-room--media-pending)
         (remhash event-id elneo-room--media-pending))
-      (let* ((run-beg (elneo-room--find-property-value
-                       'elneo-room-event-id event-id))
-             (run-end (and run-beg
-                           (next-single-property-change
-                            run-beg 'elneo-room-event-id nil (point-max))))
-             ;; Only an unfetched placeholder is replaceable: put-image
-             ;; keeps `elneo-room-media' on displayed images but drops
-             ;; `elneo-room-media-thumb', so keying on the thumb
-             ;; property skips them — and a message with several
-             ;; embedded images loads them one fetch at a time.
-             (beg (and run-beg
-                       (text-property-any
-                        run-beg (or run-end (point-max))
-                        'elneo-room-media-thumb t)))
+      (let* ((beg (elneo-room--find-media-placeholder event-id))
              (end (and beg
                        (next-single-property-change
                         beg 'elneo-room-media-thumb nil (point-max)))))
@@ -7906,7 +7987,10 @@ file's magic bytes."
                   (video (elneo-room--video-media-p
                           (get-text-property beg 'elneo-room-media-data)))
                   (caption (get-text-property beg 'elneo-room-media-caption))
-                  (block-id (get-text-property beg 'elneo-room-msg-block)))
+                  (block-id (or (get-text-property beg 'elneo-room-msg-block)
+                                (get-text-property
+                                 beg 'elneo-room-media-base-id)
+                                event-id)))
               (save-excursion
                 (goto-char beg)
                 (delete-region beg end)
@@ -8047,6 +8131,7 @@ that key on the message id."
                          (elneo-room--degrade-props media name nil))))
         ;; Line stamps: the whole run is the image line, so a sibling
         ;; probe (or `o'/`s' at any position of it) sees the facts.
+        (put-text-property line-beg (point) 'read-only t)
         (put-text-property line-beg (point)
                            'elneo-room-msg-block base-id)
         (put-text-property line-beg (point)
@@ -8093,7 +8178,8 @@ block."
          ;; extensionless), so display type comes from content —
          ;; with a conversion when this Emacs cannot display it.
          (img (elneo-room--media-display-image file 320 240))
-         (block-id (get-text-property beg 'elneo-room-msg-block))
+         (block-id (or (get-text-property beg 'elneo-room-msg-block)
+                       event-id))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)

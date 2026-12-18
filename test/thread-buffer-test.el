@@ -556,6 +556,25 @@
                                  (mx-faces-at (1- (point))))
                            t)
                       t)
+            (elneo-thread--on-reactions-update
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$root"
+                   :reactions '((:key "👍" :count 1))))
+            (goto-char (point-min))
+            (search-forward "👍")
+            (let ((pos (match-beginning 0))
+                  (bounds (elneo-room--msg-block-bounds "$root")))
+              (mx-check "a root reaction row joins the root block"
+                        (list (get-text-property pos 'elneo-room-event-id)
+                              (get-text-property pos
+                                                 'elneo-room-msg-block)
+                              (get-text-property pos
+                                                 'elneo-room-reaction-line)
+                              (and bounds
+                                   (<= (car bounds) pos)
+                                   (< pos (cdr bounds))
+                                   t))
+                        (list "$root" "$root" t t)))
             (elneo-thread--on-redaction
              (list :profile "mxtest" :room-id "!r:mxtest.org"
                    :event-id "$root"))

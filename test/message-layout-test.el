@@ -120,6 +120,16 @@
           (setq n (1+ n)))
         n)))
 
+  (defun mx-readonly-gap ()
+    "First history position without `read-only', or nil."
+    (save-excursion
+      (let ((pos (point-min))
+            (end (elneo-room--input-beg-pos)))
+        (while (and (< pos end)
+                    (get-text-property pos 'read-only))
+          (setq pos (1+ pos)))
+        (and (< pos end) pos))))
+
   (defun mx-check-exact-stamp (label id &rest stale)
     "Check ID's block is one exact stamp; each (PROP . VALUE) in STALE is gone."
     (let* ((bounds (elneo-room--msg-block-bounds id))
@@ -774,6 +784,196 @@
                       (list (and (search-forward "before" nil t) t)
                             (and (search-forward "after" nil t) t)))
                     (list t t)))
+      (kill-buffer buf)))
+
+  ;; ---- B4b: extras and async rows by property ----
+
+  ;; Reactions on a poll message sit below the poll rows; add, change
+  ;; and remove find that row by property inside the block.
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (buf (mx-room-with
+               (list (mx-msg "$before" "before")
+                     (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                             :poll poll)
+                     (mx-msg "$after" "after"))))
+         (upd (lambda (entries)
+                (elneo-room--on-reactions-update
+                 (list :profile "mxtest" :room-id "!r:mxtest.org"
+                       :event-id "$p" :reactions entries)))))
+    (unwind-protect
+        (with-current-buffer buf
+          (funcall upd '((:key "👍" :count 1)))
+          (let ((bounds (elneo-room--msg-block-bounds "$p")))
+            (mx-check "b4b react add: reaction row is inside the block"
+                      (and bounds
+                           (save-excursion
+                             (goto-char (point-min))
+                             (and (search-forward "‹ 👍" nil t)
+                                  (<= (car bounds) (match-beginning 0))
+                                  (< (match-end 0) (cdr bounds))
+                                  t)))
+                      t)
+            (mx-check "b4b react add: reaction stays below the poll options"
+                      (save-excursion
+                        (goto-char (point-min))
+                        (and (< (progn (search-forward "Pizza") (point))
+                                (progn (search-forward "‹ 👍")
+                                       (match-beginning 0)))
+                             t))
+                      t))
+          (mx-check-exact-stamp "b4b react add" "$p")
+          (mx-check "b4b react add: history stays read-only"
+                    (mx-readonly-gap) nil)
+          (mx-check-exact-stamp "b4b react add before" "$before")
+          (mx-check-exact-stamp "b4b react add after" "$after")
+          (funcall upd '((:key "❤" :count 2)))
+          (mx-check "b4b react change: old row replaced, one row left"
+                    (list (mx-text-count "👍")
+                          (mx-text-count "❤ ×2")
+                          (mx-text-count "‹"))
+                    (list 0 1 1))
+          (mx-check-exact-stamp "b4b react change" "$p")
+          (funcall upd nil)
+          (mx-check "b4b react remove: row and property gone"
+                    (list (mx-text-count "‹")
+                          (mx-prop-count 'elneo-room-reaction-line t)
+                          (mx-text-count "Pizza"))
+                    (list 0 0 1))
+          (mx-check-exact-stamp "b4b react remove" "$p")
+          (mx-check-exact-stamp "b4b react remove before" "$before")
+          (mx-check-exact-stamp "b4b react remove after" "$after"))
+      (kill-buffer buf)))
+
+  ;; Media callback after a re-render with the fetch in flight: the
+  ;; old fetch fills the fresh placeholder and its caption stays in
+  ;; the fresh block.
+  (let* ((media '((source (url . "mxc://h/p"))
+                  (mimetype . "image/png")
+                  (filename . "pic.png")))
+         (buf (mx-room-with
+               (list (mx-msg "$before" "before")
+                     (mx-msg "$pic" "old caption" :msgtype "m.image"
+                             :media media)
+                     (mx-msg "$after" "after"))))
+         (fetch-cb nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (cl-letf (((symbol-function 'elneo--image-for-display)
+                     (lambda (path) path))
+                    ((symbol-function 'create-image)
+                     (lambda (&rest _) '(fake-image)))
+                    ((symbol-function 'insert-image)
+                     (lambda (_img string &rest _) (insert string)))
+                    ((symbol-function 'default-font-height) (lambda () 24))
+                    ((symbol-function 'default-font-width) (lambda () 10))
+                    ((symbol-function 'elneo-download-media)
+                     (lambda (_profile _source _format callback &rest _)
+                       (setq fetch-cb callback))))
+            (elneo-room--fetch-media-range (point-min) (point-max))
+            (mx-check "b4b media in-flight: fetch started"
+                      (list (and fetch-cb t)
+                            (gethash "$pic" elneo-room--media-pending))
+                      (list t t))
+            (elneo-room--on-edited
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$pic" :body "new caption"
+                   :msgtype "m.image" :media media))
+            (mx-check "b4b media in-flight: re-render has the new caption"
+                      (list (mx-text-count "old caption")
+                            (mx-text-count "new caption"))
+                      (list 0 1))
+            (funcall fetch-cb "mxtest" '((@ok . t) (path . "/cache/pic.png")))
+            (mx-check "b4b media in-flight: callback fills the new block"
+                      (list (mx-text-count "[image]")
+                            (mx-text-count "new caption")
+                            (mx-prop-count 'elneo-room-media-thumb t))
+                      (list 1 1 0))
+            (mx-check-exact-stamp "b4b media in-flight" "$pic")
+            (mx-check "b4b media in-flight: history stays read-only"
+                      (mx-readonly-gap) nil)
+            (mx-check "b4b media in-flight: caption is inside the block"
+                      (let ((bounds (elneo-room--msg-block-bounds "$pic")))
+                        (and bounds
+                             (save-excursion
+                               (goto-char (point-min))
+                               (search-forward "new caption")
+                               (<= (car bounds) (match-beginning 0))
+                               (< (match-end 0) (cdr bounds)))))
+                      t)
+            (mx-check-exact-stamp "b4b media in-flight before" "$before")
+            (mx-check-exact-stamp "b4b media in-flight after" "$after")))
+      (kill-buffer buf)))
+
+  ;; A stale media callback whose placeholder is gone is a no-op.
+  (let* ((media '((source (url . "mxc://h/p"))
+                  (mimetype . "image/png")
+                  (filename . "pic.png")))
+         (buf (mx-room-with
+               (list (mx-msg "$before" "before")
+                     (mx-msg "$pic" "old caption" :msgtype "m.image"
+                             :media media)
+                     (mx-msg "$after" "after"))))
+         (fetch-cb nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (cl-letf (((symbol-function 'elneo-download-media)
+                     (lambda (_profile _source _format callback &rest _)
+                       (setq fetch-cb callback))))
+            (elneo-room--fetch-media-range (point-min) (point-max))
+            (elneo-room--on-edited
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$pic" :body "now text"
+                   :msgtype "m.text" :media nil))
+            (let ((text (buffer-substring-no-properties
+                         (point-min) (point-max))))
+              (funcall fetch-cb "mxtest"
+                       '((@ok . t) (path . "/cache/pic.png")))
+              (mx-check "b4b stale media: callback leaves the block alone"
+                        (buffer-substring-no-properties
+                         (point-min) (point-max))
+                        text)
+              (mx-check "b4b stale media: no media props returned"
+                        (list (mx-prop-count 'elneo-room-media t)
+                              (mx-prop-count 'elneo-room-media-thumb t))
+                        (list 0 0))
+              (mx-check-exact-stamp "b4b stale media" "$pic"))))
+      (kill-buffer buf)))
+
+  ;; Read-only history invariant across incremental updates: append,
+  ;; day separators, edits and reaction rows insert text into history;
+  ;; an unmarked insertion leaves it writable until the next full
+  ;; render rewrites the property.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$a" "first")
+                    (mx-msg "$b" "second" :ts (+ mx-ts 1000))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (mx-check "read-only: full render covers history"
+                    (mx-readonly-gap) nil)
+          (goto-char elneo-room--append-point)
+          (elneo-room--append-messages
+           (list (mx-msg "$c" "third"
+                         :ts (+ mx-ts (* 24 3600 1000)))))
+          (mx-check "read-only: live append draws a day separator"
+                    (mx-text-count
+                     (elneo-room--day (+ mx-ts (* 24 3600 1000))))
+                    1)
+          (mx-check "read-only: live append and day separator"
+                    (mx-readonly-gap) nil)
+          (elneo-room--replace-message
+           "$b" (mx-msg "$b" "edited second" :ts (+ mx-ts 1000)))
+          (mx-check "read-only: edited block"
+                    (list (mx-text-count "edited second")
+                          (mx-readonly-gap))
+                    (list 1 nil))
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$b" :reactions '((:key "👍" :count 1))))
+          (mx-check "read-only: reaction row"
+                    (list (mx-text-count "‹ 👍")
+                          (mx-readonly-gap))
+                    (list 1 nil)))
       (kill-buffer buf)))
 
   ;; ---- B4a: exact block replacement and re-keying ----
