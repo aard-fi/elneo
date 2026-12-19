@@ -135,6 +135,8 @@
           (let ((calls nil))
             (mx-with-android
              (cl-letf (((symbol-function 'display-images-p) (lambda () t))
+                       ((symbol-function 'image-type-from-file-header)
+                        (lambda (_path) 'png))
                        ((symbol-function 'find-file)
                         (lambda (path) (push (list 'find-file path) calls)))
                        ((symbol-function 'android-browse-url)
