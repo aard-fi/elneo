@@ -84,7 +84,8 @@
               (elneo-room--insert-rich-body
                (list :event-id "$r1"
                      :formatted-body
-                     "haha <img data-mx-emoticon=\"\" src=\"mxc://hs/e\" alt=\"haha\" height=\"32\">")))
+                     "haha <img data-mx-emoticon=\"\" src=\"mxc://hs/e\" alt=\"haha\" height=\"32\">")
+               (elneo-room--layout-classic)))
             (goto-char (point-min))
             (search-forward "[image]")
             (setq mx-img-pos (match-beginning 0))
@@ -111,7 +112,8 @@
             (let ((elneo-room-load-embedded-images nil))
               (elneo-room--insert-rich-body
                (list :event-id "$r2" :formatted-body
-                     "no <img src=\"mxc://hs/e\"> fetch")))
+                     "no <img src=\"mxc://hs/e\"> fetch")
+               (elneo-room--layout-classic)))
             (mx-check "gate: off renders a bare marker"
                       (text-property-any (point-min) (point-max)
                                          'elneo-room-media-thumb t)
@@ -120,7 +122,8 @@
             (let ((elneo-room-load-embedded-images t))
               (elneo-room--insert-rich-body
                (list :event-id "$r3" :formatted-body
-                     "no <img src=\"https://web/e.png\"> fetch")))
+                     "no <img src=\"https://web/e.png\"> fetch")
+               (elneo-room--layout-classic)))
             (mx-check "gate: an http source is never fetched"
                       (text-property-any (point-min) (point-max)
                                          'elneo-room-media-thumb t)

@@ -208,7 +208,8 @@
       (elneo-room--insert-rich-body
        (list :event-id "$r1"
              :formatted-body
-             "<a href=\"https://matrix.to/#/@a:hs\">@a</a> and <b>bold</b> words final https://last.example/page"))
+             "<a href=\"https://matrix.to/#/@a:hs\">@a</a> and <b>bold</b> words final https://last.example/page")
+       (elneo-room--layout-classic))
       (let* ((text (buffer-substring (point-min) (point-max)))
              (pill-ix (string-search "@a" text))
              (bare-ix (string-search "https://last.example/page" text)))

@@ -75,20 +75,31 @@
         (elneo-room--reset-input-area ""))
       buf))
 
-  (defun mx-layout-block (msg layout &optional reactions)
-    "Insert MSG with LAYOUT at point and stamp it as one block.
+  (defun mx-format-block (msg format layout &optional reactions)
+    "Insert MSG with FORMAT and LAYOUT at point and stamp one block.
 REACTIONS, when non-nil, replaces MSG's reactions for this render.
 Returns the body anchor."
     (when reactions
       (setq msg (plist-put (copy-sequence msg) :reactions reactions)))
     (puthash (plist-get msg :event-id) msg elneo-room--seen)
     (let* ((start (point))
-           (anchor (elneo-room--insert-message msg layout))
+           (anchor (elneo-room--render-format
+                    (elneo-room--compile-format format) msg
+                    (list :layout layout)))
            (inhibit-read-only t))
       (elneo-room--stamp-message-block
-       (plist-get msg :event-id) (plist-get msg :ts) msg
-       start anchor layout)
+       (plist-get msg :event-id) (plist-get msg :ts) msg start anchor)
       anchor))
+
+  (defun mx-layout-block (msg layout &optional reactions)
+    "Insert MSG at LAYOUT's body column and stamp it as one block.
+REACTIONS, when non-nil, replaces MSG's reactions for this render.
+Returns the body anchor."
+    (mx-format-block
+     msg
+     (concat (make-string (elneo-room--layout-column layout) ?\s)
+             "%b%s%c\n%p%r")
+     layout reactions))
 
   (defun mx-block-covered-p (beg end id)
     "Non-nil when every character in BEG..END belongs to ID's block."
@@ -318,7 +329,7 @@ Returns the body anchor."
     (unwind-protect
         (with-current-buffer buf
           (setq-local elneo-room-avatars nil)
-          (elneo-room--insert-message (mx-msg "$ml" "one\ntwo") layout)
+          (mx-format-block (mx-msg "$ml" "one\ntwo") "%b" layout)
           (let ((lines (split-string
                         (buffer-substring-no-properties (point-min) (point-max))
                         "\n")))
@@ -335,11 +346,8 @@ Returns the body anchor."
           (let* ((msg (mx-msg "$pic" "pic.png" :msgtype "m.image"
                               :media '((source (url . "mxc://h/p"))
                                        (mimetype . "image/png"))))
-                 (start (point))
-                 (anchor (elneo-room--insert-message msg layout))
-                 (inhibit-read-only t))
-            (elneo-room--stamp-message-block
-             "$pic" mx-ts msg start anchor layout)
+                 (start (point)))
+            (mx-format-block msg "header\n%b" layout)
             (mx-check "l2 block: wrap-prefix uses the layout indent"
                       (get-text-property start 'wrap-prefix)
                       "")
@@ -360,7 +368,7 @@ Returns the body anchor."
                               :media '((mimetype . "video/mp4")
                                        (thumb_source . "mxc://h/t")
                                        (filename . "clip.mp4")))))
-            (elneo-room--insert-message msg layout)
+            (mx-format-block msg "header\n%b" layout)
             (let ((lines (split-string
                           (buffer-substring-no-properties (point-min) (point-max))
                           "\n")))
@@ -444,7 +452,7 @@ Returns the body anchor."
                       (list t "    "))))
       (kill-buffer buf)))
 
-  (let* ((layout (elneo-room--make-layout 4 70))
+  (let* ((base (elneo-room--make-layout 0 70))
          (old-poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
                             '("o2" "Sushi" 0 nil nil)))
          (new-poll (mx-poll (list "o1" "Pasta" 3 t '("@a:hs" "@b:hs" "@me:hs"))
@@ -454,24 +462,32 @@ Returns the body anchor."
     (unwind-protect
         (with-current-buffer buf
           (setq-local elneo-room-avatars nil)
-          (mx-layout-block msg layout)
-          (mx-check "l3 poll: option rows use the block layout"
-                    (mx-line-with "Pizza") "    ☑ Pizza (1)")
-          (elneo-room--on-poll-update
-           (list :profile "mxtest" :room-id "!r:mxtest.org"
-                 :event-id "$p" :poll new-poll))
-          (mx-check "l3 poll update: option rows keep the block layout"
-                    (mx-line-with "Pasta") "    ☑ Pasta (3)")
-          (let ((bounds (elneo-room--msg-block-bounds "$p")))
-            (mx-check "l3 poll update: block keeps layout and wrap-prefix"
-                      (list (and bounds
-                                 (equal (get-text-property
-                                         (car bounds) 'elneo-room-layout)
-                                        layout))
-                            (and bounds
-                                 (get-text-property
-                                  (car bounds) 'wrap-prefix)))
-                      (list t "    "))))
+          (let ((layout (elneo-room--make-layout
+                         (elneo-room--body-column) 70))
+                (indent (make-string (elneo-room--body-column) ?\s)))
+            ;; Classic template with a narrow available width: the
+            ;; derived column is the classic one, but the width comes
+            ;; from the passed layout and must survive the re-render.
+            (mx-format-block msg elneo-room--format-classic base)
+            (mx-check "l3 poll: option rows use the block layout"
+                      (mx-line-with "Pizza")
+                      (concat indent "☑ Pizza (1)"))
+            (elneo-room--on-poll-update
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$p" :poll new-poll))
+            (mx-check "l3 poll update: option rows keep the block layout"
+                      (mx-line-with "Pasta")
+                      (concat indent "☑ Pasta (3)"))
+            (let ((bounds (elneo-room--msg-block-bounds "$p")))
+              (mx-check "l3 poll update: block keeps layout and wrap-prefix"
+                        (list (and bounds
+                                   (equal (get-text-property
+                                           (car bounds) 'elneo-room-layout)
+                                          layout))
+                              (and bounds
+                                   (get-text-property
+                                    (car bounds) 'wrap-prefix)))
+                        (list t indent)))))
       (kill-buffer buf)))
 
   ;; Status riders and the read check stay on the layout-indented body
@@ -1711,6 +1727,430 @@ Returns the body anchor."
             (elneo-room--rebuild))
           (mx-check "f2a reaction clear: rebuild keeps the row gone"
                     (mx-text-count "‹") 0))
+      (kill-buffer buf)))
+
+  ;; ---- F2b: geometry and block rules for arbitrary formats ----
+
+  (defun mx-stacked-format ()
+    "Stacked format: header above a column-0 body and rows."
+    "%a%t%h%-n\n%q%b%s%c%p%r")
+
+  ;; The body token's output column fixes the block layout, not the
+  ;; base layout handed to the renderer.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (derived (elneo-room--make-layout 0 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (let ((start (point)))
+            (mx-format-block (mx-msg "$p" "hello") format base)
+            (mx-check "f2b stacked: plain header and body at column 0"
+                      (buffer-substring-no-properties
+                       (point-min) (point-max))
+                      "16:00 Ann\nhello\n")
+            (mx-check "f2b stacked: block layout comes from the body line"
+                      (list (get-text-property start 'elneo-room-layout)
+                            (get-text-property start 'wrap-prefix))
+                      (list derived ""))
+            (let ((bounds (elneo-room--msg-block-bounds "$p")))
+              (mx-check "f2b stacked: plain block covers header and body"
+                        (list bounds
+                              (and bounds
+                                   (mx-block-covered-p
+                                    (car bounds) (cdr bounds) "$p")))
+                        (list (cons start (point)) t)))))
+      (kill-buffer buf)))
+
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (derived (elneo-room--make-layout 0 80))
+         (parent (mx-msg "$parent" "the parent"
+                         :sender "@bob:hs" :sender-name "Bob"))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (puthash "$parent" parent elneo-room--seen)
+          (mx-format-block
+           (mx-msg "$reply" "the reply" :reply-to "$parent")
+           format base)
+          (mx-check "f2b stacked: reply puts quote and body below the header"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\n↳ Bob: the parent\nthe reply\n")
+          (goto-char (point-min))
+          (search-forward "↳")
+          (mx-check "f2b stacked: quote keeps its reply target"
+                    (get-text-property (1- (point)) 'elneo-room-reply-target)
+                    "$parent")
+          (let ((bounds (elneo-room--msg-block-bounds "$reply")))
+            (mx-check "f2b stacked: reply block layout and membership"
+                      (list (equal (get-text-property
+                                    (point-min) 'elneo-room-layout)
+                                   derived)
+                            bounds
+                            (and bounds
+                                 (mx-block-covered-p
+                                  (car bounds) (cdr bounds) "$reply")))
+                      (list t (cons (point-min) (point-max)) t))))
+      (kill-buffer buf)))
+
+  ;; A quote keeps the column where its token starts, and an inline
+  ;; body breaks below it at that same column.
+  (let* ((base (elneo-room--make-layout 0 80))
+         (parent (mx-msg "$parent" "the parent"
+                         :sender "@bob:hs" :sender-name "Bob"))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (puthash "$parent" parent elneo-room--seen)
+          (let ((start (point)))
+            (mx-format-block
+             (mx-msg "$reply" "the reply" :reply-to "$parent")
+             "%-n | %q%b" base)
+            (mx-check "f2b quote: body breaks below the quote column"
+                      (buffer-substring-no-properties
+                       (point-min) (point-max))
+                      "Ann | ↳ Bob: the parent\n      the reply\n")
+            (mx-check "f2b quote: derived layout uses the quote column"
+                      (get-text-property start 'elneo-room-layout)
+                      (elneo-room--make-layout 6 80))))
+      (kill-buffer buf)))
+
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block (mx-msg "$p" "one\ntwo") format base)
+          (mx-check "f2b stacked: hard newlines stay at the body column"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\none\ntwo\n"))
+      (kill-buffer buf)))
+
+  ;; A plain body at a nonzero token column indents its hard newlines
+  ;; and sizes its width from that column.
+  (let* ((base (elneo-room--make-layout 19 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (let ((start (point)))
+            (mx-format-block (mx-msg "$p" "one\ntwo") "  %b" base)
+            (mx-check "f2b body: token column indents hard newlines"
+                      (buffer-substring-no-properties
+                       (point-min) (point-max))
+                      "  one\n  two\n")
+            (mx-check "f2b body: derived width subtracts the token column"
+                      (get-text-property start 'elneo-room-layout)
+                      (elneo-room--make-layout 2 80))))
+      (kill-buffer buf)))
+
+  ;; Picture body on a line with header content breaks to its own
+  ;; line at the body token's column.
+  (let* ((base (elneo-room--make-layout 0 80))
+         (pic (mx-msg "$pic" "pic.png" :msgtype "m.image"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png")
+                               (filename . "pic.png"))))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block pic "%-n:%b" base)
+          (mx-check "f2b block body: picture breaks to the body column"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "Ann:\n    [image: pic.png]\n")
+          (mx-check "f2b block body: picture block gets the body layout"
+                    (get-text-property (point-min) 'elneo-room-layout)
+                    (elneo-room--make-layout 4 80)))
+      (kill-buffer buf)))
+
+  ;; Explicit newline before the body needs no extra break, and the
+  ;; picture starts at column 0 with the stacked header above it.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (pic (mx-msg "$pic" "pic.png" :msgtype "m.image"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png")
+                               (filename . "pic.png"))))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block pic format base)
+          (mx-check "f2b stacked: picture needs no extra break after newline"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\n[image: pic.png]\n")
+          (let ((bounds (elneo-room--msg-block-bounds "$pic")))
+            (mx-check "f2b stacked: picture block layout and membership"
+                      (list (equal (get-text-property
+                                    (point-min) 'elneo-room-layout)
+                                   (elneo-room--make-layout 0 80))
+                            bounds
+                            (and bounds
+                                 (mx-block-covered-p
+                                  (car bounds) (cdr bounds) "$pic")))
+                      (list t (cons (point-min) (point-max)) t))))
+      (kill-buffer buf)))
+
+  ;; Rich body width follows the derived body column.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 24))
+         (derived (elneo-room--make-layout 0 24))
+         (msg (mx-msg "$rich" "aaaa bbbb cccc dddd eeee ffff"
+                      :formatted-body
+                      "<p>aaaa bbbb cccc dddd eeee ffff</p>"))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-rich-bodies t)
+          (let ((start (point)))
+            (mx-format-block msg format base)
+            (let* ((text (buffer-substring-no-properties
+                          (point-min) (point-max)))
+                   (lines (split-string text "\n" t)))
+              (mx-check "f2b rich: body wraps to the derived width"
+                        (> (length lines) 2) t)
+              (mx-check "f2b rich: wrapped lines stay at column 0"
+                        (cl-every (lambda (line)
+                                    (not (string-prefix-p " " line)))
+                                  (cdr lines))
+                        t)
+              (mx-check "f2b rich: block carries the derived width"
+                        (get-text-property start 'elneo-room-layout)
+                        derived))))
+      (kill-buffer buf)))
+
+  ;; Media callback caption row uses the derived layout, not the base.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (derived (elneo-room--make-layout 0 80))
+         (media '((source (url . "mxc://h/p"))
+                  (mimetype . "image/png")
+                  (filename . "pic.png")))
+         (msg (mx-msg "$pic" "caption here" :msgtype "m.image"
+                      :media media))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block msg format base)
+          (cl-letf (((symbol-function 'elneo--image-for-display)
+                     (lambda (path) path))
+                    ((symbol-function 'create-image)
+                     (lambda (&rest _) '(fake-image)))
+                    ((symbol-function 'insert-image)
+                     (lambda (_img string &rest _) (insert string)))
+                    ((symbol-function 'default-font-height)
+                     (lambda () 24)))
+            (elneo-room--on-media
+             buf "$pic" '((@ok . t) (path . "/cache/png"))))
+          (mx-check "f2b stacked: media caption sits at column 0"
+                    (mx-line-with "caption here") "caption here")
+          (let ((pos (save-excursion
+                       (goto-char (point-min))
+                       (search-forward "caption here")
+                       (match-beginning 0))))
+            (mx-check "f2b stacked: media caption keeps the derived layout"
+                      (list (get-text-property pos 'elneo-room-layout)
+                            (get-text-property pos 'wrap-prefix))
+                      (list derived "")))
+          (let ((bounds (elneo-room--msg-block-bounds "$pic")))
+            (mx-check "f2b stacked: media caption extends block membership"
+                      (and bounds
+                           (mx-block-covered-p
+                            (car bounds) (cdr bounds) "$pic"))
+                      t)))
+      (kill-buffer buf)))
+
+  ;; Poll rows start their own line at the body column.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (msg (mx-msg "$poll" "Lunch?" :msgtype "m.poll.start"
+                      :poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                                     '("o2" "Sushi" 0 nil nil))))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block msg format base)
+          (mx-check "f2b stacked: poll rows start their own line at column 0"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    (concat "16:00 Ann\nLunch?\n"
+                            "☑ Pizza (1)\n☐ Sushi\n"))
+          (let ((bounds (elneo-room--msg-block-bounds "$poll")))
+            (mx-check "f2b stacked: poll block layout and membership"
+                      (list (equal (get-text-property
+                                    (point-min) 'elneo-room-layout)
+                                   (elneo-room--make-layout 0 80))
+                            bounds
+                            (and bounds
+                                 (mx-block-covered-p
+                                  (car bounds) (cdr bounds) "$poll")))
+                      (list t (cons (point-min) (point-max)) t))))
+      (kill-buffer buf)))
+
+  ;; Reaction rows start their own line at the body column.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (msg (mx-msg "$react" "react me"
+                      :reactions '((:key "👍" :count 1))))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block msg format base)
+          (mx-check "f2b stacked: reaction row starts its own line at column 0"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\nreact me\n‹ 👍\n")
+          (let ((bounds (elneo-room--msg-block-bounds "$react")))
+            (mx-check "f2b stacked: reaction block layout and membership"
+                      (list (equal (get-text-property
+                                    (point-min) 'elneo-room-layout)
+                                   (elneo-room--make-layout 0 80))
+                            bounds
+                            (and bounds
+                                 (mx-block-covered-p
+                                  (car bounds) (cdr bounds) "$react")))
+                      (list t (cons (point-min) (point-max)) t))))
+      (kill-buffer buf)))
+
+  ;; Status/check stay on the body line; block marks cover the header
+  ;; and body, while the read check stays outside the pass.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (msg (mx-msg "$p" "seen msg" :thread-root "$root"
+                      :edited t :read-check t :read-by '("@bob:hs")))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block msg format base)
+          (mx-check "f2b stacked: status and check follow the body"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    (concat "16:00 " elneo-room-thread-glyph
+                            " Ann\nseen msg (edited) ✓✓\n"))
+          (goto-char (point-min))
+          (search-forward "seen")
+          (let* ((body-face (get-text-property (1- (point)) 'face))
+                 (faces (if (listp body-face) body-face (list body-face)))
+                 (check-pos (progn (search-forward "✓✓")
+                                   (match-beginning 0))))
+            (mx-check "f2b stacked: header and body take tint and read dim"
+                      (list (and (memq 'elneo-room-thread faces) t)
+                            (and (memq 'elneo-room-read faces) t))
+                      (list t t))
+            (mx-check "f2b stacked: check stays outside the mark pass"
+                      (get-text-property check-pos 'face)
+                      'elneo-room-read)))
+      (kill-buffer buf)))
+
+  ;; Member and emote rows keep their semantics under the stacked
+  ;; format: no sender cell on member rows, raw emote keeps its star.
+  (let* ((format (mx-stacked-format))
+         (base (elneo-room--make-layout 19 80))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (mx-format-block
+           (mx-msg "$member" "joined the room" :msgtype "m.member")
+           format base)
+          (let ((member-end (point)))
+            (mx-format-block
+             (mx-msg "$emote" "waves" :msgtype "m.emote")
+             format base)
+            (mx-check "f2b stacked: member and emote keep their semantics"
+                      (buffer-substring-no-properties
+                       (point-min) (point-max))
+                      (concat "16:00 \njoined the room\n"
+                              "16:00 * Ann\nwaves\n"))
+            (let ((member-bounds (cons (point-min) member-end))
+                  (emote-bounds (cons member-end (point-max))))
+              (mx-check "f2b stacked: member and emote blocks cover their rows"
+                        (list (mx-block-covered-p
+                               (car member-bounds) (cdr member-bounds)
+                               "$member")
+                              (mx-block-covered-p
+                               (car emote-bounds) (cdr emote-bounds)
+                               "$emote"))
+                        (list t t)))))
+      (kill-buffer buf)))
+
+  ;; Classic template: derived geometry follows the real prefix
+  ;; column, not the padded sender grid (17), for emote, member and
+  ;; thread-glyph reply rows.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (elneo-room--append-messages
+           (list (mx-msg "$emote" "one\ntwo" :msgtype "m.emote")))
+          (mx-check "classic emote: hard newlines use the real prefix column"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 * Ann one\n            two\n")
+          (mx-check "classic emote: layout and wrap-prefix use the body column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 12 80)
+                          "            ")))
+      (kill-buffer buf)))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (elneo-room--append-messages
+           (list (mx-msg "$member" "joined the room" :msgtype "m.member")))
+          (mx-check "classic member: body starts at the real prefix column"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 joined the room\n")
+          (mx-check "classic member: layout and wrap-prefix use the body column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 6 80)
+                          "      ")))
+      (kill-buffer buf)))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (puthash "$parent"
+                   (mx-msg "$parent" "parent"
+                           :sender "@bob:hs" :sender-name "Bob")
+                   elneo-room--seen)
+          (elneo-room--append-messages
+           (list (mx-msg "$reply" "reply"
+                         :thread-root "$root" :reply-to "$parent")))
+          (mx-check "classic thread reply: quote and body use the glyph column"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    (concat "16:00 " elneo-room-thread-glyph
+                            " Ann        ↳ Bob: parent\n"
+                            "                    reply\n"))
+          (mx-check "classic thread reply: layout and wrap-prefix use the glyph column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 20 80)
+                          "                    ")))
       (kill-buffer buf)))
 
   ;; ---- thread root through the public open path ----
