@@ -2278,6 +2278,45 @@ Returns the body anchor."
                      (point-min) (point-max))))
       (kill-buffer buf)))
 
+  ;; auto picks stacked on Android; explicit classic still wins.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (cl-letf (((symbol-function 'featurep)
+                     (lambda (feature) (eq feature 'android))))
+            (elneo-room--append-messages (list (mx-msg "$p" "hello"))))
+          (mx-check "f4 android auto: renders stacked"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\nhello\n")
+          (mx-check "f4 android auto: stacked body is full width"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 0 80) "")))
+      (kill-buffer buf)))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'classic)
+          (cl-letf (((symbol-function 'featurep)
+                     (lambda (feature) (eq feature 'android))))
+            (elneo-room--append-messages (list (mx-msg "$p" "hello"))))
+          (mx-check "f4 android classic override: renders classic"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann        hello\n")
+          (mx-check "f4 android classic override: classic body column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 17 80)
+                          "                 ")))
+      (kill-buffer buf)))
+
   ;; Explicit stacked style renders header, quote and body stacked.
   (let* ((parent (mx-msg "$parent" "the parent"
                          :sender "@bob:hs" :sender-name "Bob"))

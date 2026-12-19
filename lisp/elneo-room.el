@@ -3065,7 +3065,7 @@ style:
 
 (defcustom elneo-room-message-style 'auto
   "Room message layout style.
-`auto' resolves to the desktop default (`classic') for now.  A
+`auto' resolves to `stacked' on Android and `classic' elsewhere.  A
 symbol names an entry in `elneo-room-message-styles'; a plist is a
 custom style spec of the same shape as an entry, e.g.
   (setq elneo-room-message-style \\='(:format \"%-n\n%q%b%s%c%p%r\"))
@@ -3091,11 +3091,14 @@ falls back to `classic'."
 (defun elneo-room--message-style-spec (style)
   "Style spec plist for STYLE, or nil when STYLE is invalid.
 A symbol names an entry in `elneo-room-message-styles'; `auto'
-resolves to `classic' for now.  A custom style is a spec plist."
+resolves to `stacked' on Android and `classic' elsewhere.  A custom
+style is a spec plist."
   (cond
    ((eq style 'auto)
-    (or (cdr (assq 'classic elneo-room-message-styles))
-        (list :format elneo-room--format-classic)))
+    (let ((default (if (featurep 'android) 'stacked 'classic)))
+      (or (cdr (assq default elneo-room-message-styles))
+          (cdr (assq 'classic elneo-room-message-styles))
+          (list :format elneo-room--format-classic))))
    ((symbolp style)
     (cdr (assq style elneo-room-message-styles)))
    ((and (consp style) (proper-list-p style))

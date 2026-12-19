@@ -1,5 +1,5 @@
 #+title: ElNeo — e2e-enabled Matrix client for Emacs
-#+options: toc:2
+#+options: toc:2 f:t
 
 * elneo                                                               :TOC_4:
 - [[#introduction][Introduction]]
@@ -8,6 +8,7 @@
   - [[#building-the-daemon][Building the daemon]]
 - [[#usage][Usage]]
   - [[#room-buffers][Room buffers]]
+  - [[#message-layout][Message layout]]
   - [[#the-room-bar][The room bar]]
   - [[#sending-files][Sending files]]
   - [[#configuration][Configuration]]
@@ -29,6 +30,8 @@
   - [[#root-buffer-telega-vs-room-bar][Root buffer (telega) vs room bar]]
 - [[#data-storage][Data storage]]
 - [[#device-verification-and-key-recovery][Device verification and key recovery]]
+- [[#feature-comparison][Feature comparison]]
+  - [[#footnotes][Footnotes]]
 
 * Introduction
 
@@ -62,7 +65,8 @@ TL;DR: Pretty much everything apart from voice and video calling — voice notes
 
 - *Multi-account, all online at once*: rooms from every account appear in one merged room bar.
 - *Fixed room bar*: one side window spanning the frame height, with live-re-sorting on room activity, and various filter options. The bar folds into a narrow rail (=w= in the bar, or the « handle): one avatar initial and unread badge per room, built for narrow frames and touch (=elneo-room-bar-resting-state= picks the shape a fresh bar starts in; experimental).
-- *Room buffers*: history backfill, live message appends, sending, replies, reactions, edits and redactions, read receipts, copy messages and message links, forward messages, pinned messages, drafts surviving buffer kill, encryption backfill, ...
+- *Room buffers*: history backfill, live message appends, sending, replies, reactions, edits and redactions, read receipts, copy messages and message links, forward messages, pinned messages, drafts surviving buffer kill, re-fetching messages when room keys arrive, ...
+- *Message layout*: configurable message formats — from the classic single-line layout to a stacked header-and-body layout for narrow Android panes, or a custom format; see [[#message-layout][Message layout]].
 - *Room management*: the =C-c ?= settings view puts actions next to the facts they act on — name and topic, invite/kick/ban, per-room notification modes (all messages, mentions and keywords, muted), leave and forget, and pointers into upgraded rooms.
 - *Mention completion*: typing =@= in a room draft offers the room's member roster in a minibuffer picker. =@room= also is available.
 - *Media*: on-disk media caching (view with =elneo-media-cache-dired=), background fetching and back-fill. Pictures are displayed inline, video messages show the sender's thumbnail with a =▶= mark, and an image or video caption renders on its own line under the thumbnail; voice notes render as waveforms; images embedded in rich bodies (custom emotes and stickers) render on their own line under the message when =elneo-room-load-embedded-images= is on (=Y= toggles it per room), sized from the tag's height attribute; =RET= downloads the file and hands it to =elneo-voice-player-command= (a command like mpv) or, when unset, to whatever =elneo-open-file-function= opens media with — =ready-player-mode= makes playback work, the default =find-file= just shows the bytes. Formats Emacs cannot decode are converted on the way in (built-in =image-convert= first, then sips/magick), and images can be rescaled on the way out (a =C-u= on send prompts for a size; =elneo-image-oversize-action= can ask about big ones first). Attaching works by selecting a direct file, selecting via dired, sending from dired, sending from any buffer with a file attached, or by drag and drop.
@@ -129,6 +133,58 @@ Invited rooms open with a join / decline / ignore prompt, and a successful accep
 
 Room basics are managed from the =C-c ?= settings view, actions next to what they act on: the Name and Topic facts carry =rename= and =topic= buttons, an =Actions:= row clusters =invite=, =kick=, =ban= and =leave= (=leave= declines an invited room), and a left room offers =forget= instead.  An upgraded room shows =Upgraded to:= / =Continues:= fact lines with =open= buttons into the linked room.  The same actions plus join, room creation, direct messages and the account page are grouped in the =C-c C-m= transient.  Member picks complete over the room's roster (typed user ids work too), bans confirm, leaving asks, and an empty reason or name goes out without the field.
 
+** Message layout
+:PROPERTIES:
+:CUSTOM_ID: message-layout
+:END:
+
+Messages are rendered from a format string. Choose a style with =elneo-room-message-style=: the default =auto= picks =stacked= on Android and =classic= elsewhere. Set a symbol from =elneo-room-message-styles=, or a custom spec plist:
+
+#+begin_src elisp
+(setq elneo-room-message-style 'stacked)
+(setq elneo-room-message-style '(:format "%-n: %b"))
+#+end_src
+
+The predefined styles are:
+
+| Style    | Layout                                                              |
+|----------+---------------------------------------------------------------------|
+| =classic=  | single-line prefix with padded sender; the desktop default          |
+| =compact=  | =classic= without sender padding, long names truncated                |
+| =irc=      | bracketed time and unpadded truncated sender                        |
+| =stacked=  | time and sender header above a full-width body; the Android default |
+| =clbuttic= | =classic= with the raw, unmodified sender                             |
+
+Custom formats use these tokens:
+
+| Token | Element                                                 |
+|-------+---------------------------------------------------------|
+| =%a=    | avatar/icon cell (empty when avatars are off)           |
+| =%t=    | HH:MM timestamp; =%-t= drops its trailing space           |
+| =%n=    | sender name padded/truncated to =elneo-room-sender-width= |
+| =%-n=   | raw sender name, no padding or truncation               |
+| =%N=    | sender name truncated to the sender width, no padding   |
+| =%h=    | thread-root glyph                                       |
+| =%q=    | reply quote                                             |
+| =%b=    | body (required exactly once)                            |
+| =%s=    | status riders: trust, edited, pinned, send lifecycle    |
+| =%c=    | read checkmarks                                         |
+| =%p=    | poll rows                                               |
+| =%r=    | reaction rows                                           |
+
+Literal text, newlines and =%%= pass through. Unknown, repeated or missing tokens make a format invalid. An invalid style warns once and falls back to =classic= instead of breaking the room. Add a named style by consing an entry onto =elneo-room-message-styles=:
+
+#+begin_src elisp
+(setq elneo-room-message-styles
+      (cons '(tiny . (:format "%-n: %b")) elneo-room-message-styles))
+#+end_src
+
+The classic template is =%a%t%h%n%q%b%s%c\n%p%r=. The body's position sets its column and width for wrapping and rich rendering. =%p= and =%r= render below the body at that column.
+
+Changing the style affects messages rendered afterwards; existing blocks keep their old layout until they are replaced, the room is refetched (=C-c C-r=), or the buffer is rebuilt.
+
+Member/system rows and day separators are not style-driven and keep their usual rendering.
+
 ** The room bar
 
 The room bar is a fixed side window holding every registered account's rooms in one list, live re-sorted on room activity; where it sits and how wide it is are =elneo-room-bar-side= / =elneo-room-bar-width=.  =RET= opens the room at point; on an account header it folds that account's section.
@@ -187,7 +243,7 @@ Bare keys are commands on the history and self-insert in the draft — the same 
 | =RET=     | =elneo-room--ret=              | on the history: prompt for the message in the minibuffer |
 | =RET=     | =elneo-room--ret=              | on a reply quote: jump to the message it answers         |
 | =RET=     | =elneo-room--ret=              | on a link at point: open it in =browse-url=                |
-| =RET=     | =elneo-room--ret=              | on a voice message: download and hand it to your player   |
+| =RET=     | =elneo-room--ret=              | on a voice message: download and hand it to your player  |
 | =C-j=     | =elneo-room--input-newline=    | Newline (multi-line drafts)                              |
 | =C-c C-c= | =elneo-room-send=              | Prompt for the message in the minibuffer instead         |
 | =C-c C-a= | =elneo-room-attach=            | Attach a file by path (= [image: PATH]= / =[file: PATH]=)  |
@@ -237,7 +293,7 @@ Bare keys are commands on the history and self-insert in the draft — the same 
 | =C-c C-r= | =elneo-room-refetch=     | Re-fetch the first page of history (escape hatch for a failed fetch/render) |
 | =t=       | =elneo-room--t=          | Open the thread the message at point belongs to                             |
 | =y=       | =elneo-room--y=          | Toggle rich rendering (=C-u=: follow the global)                              |
-| =Y=       | =elneo-room--Y=          | Toggle rich-body image loading (=C-u=: global)                                 |
+| =Y=       | =elneo-room--Y=          | Toggle rich-body image loading (=C-u=: global)                                |
 | =A=       | =elneo-room--A=          | Toggle the sender avatar column (=C-u=: global)                               |
 | =T=       | =elneo-room--T=          | Toggle sender trust marks (=C-u=: global)                                     |
 | =<prior>= | =elneo-room-older=       | Load and jump one screen of older history                                   |
@@ -451,3 +507,67 @@ Existing accounts (keys set up elsewhere, or no backup to adopt from) still use 
 5. *Disable recovery*: =M-x elneo-disable-recovery= (or the =disable= button) deletes the server-side key backup, clears secret storage and has the homeserver record the backup as disabled, so nothing    re-enables it behind the user's back.  Encrypted history no other device already holds is gone with the backup — it does not come back.  The daemon also drops its (now stale) recovery-key copy and never re-adopts anything.
 
 *Trust marks*: encrypted rooms can show a mark after each message telling whether the sender's sending device is verified — ✓ for verified, ⚠ for unverified/signed-never-verified, ✗ for a real verification anomaly (the identity no longer matching the sending device). This is off by default - =T= in the room (or the options menu) toggles it, per-buffer override or global default.  Like Element's shields, the marks are a snapshot taken at decryption time: a device verified later keeps its unverified mark on messages that arrived before, and completing a verification re-renders the marked buffers so new arrivals pick up the state.
+
+* Feature comparison
+:PROPERTIES:
+:CUSTOM_ID: feature-comparison
+:END:
+
+This compares ElNeo with [[https://github.com/alphapapa/ement.el][Ement.el]] and [[https://element-hq.github.io/element-x/][Element X]], the next-generation Element on mobile. The first block follows the feature fields of the official [[https://matrix.org/ecosystem/clients/][Matrix.org client directory]]; the rows below cover other client features. 🤷 means the directory or feature tracker has no assessment, not a confirmed no.
+
+✅ supported, ❌ unsupported, ⚠️ partially supported, 🤷 unknown
+
+| Feature                                   | ElNeo                                  | Ement.el                        | Element X         |
+|-------------------------------------------+----------------------------------------+---------------------------------+-------------------|
+| End-to-end encryption                     | ✅                                     | ❌ (Pantalaimon)                | ✅                |
+| Spaces                                    | ⚠️ (browse/join)                       | ✅                              | ✅                |
+| Threads                                   | ⚠️ (experimental)                      | ❌                              | ⚠️                |
+| Voice and video calls (1:1)               | ❌                                     | ❌                              | ❌                |
+| Voice and video calls (Jitsi)             | ❌                                     | ❌                              | ❌                |
+| Voice and video calls (MatrixRTC)         | ❌                                     | ❌                              | ✅                |
+| Legacy SSO                                | ❌                                     | ✅                              | ❌                |
+| OAuth 2.0                                 | ❌                                     | 🤷                              | ✅                |
+| Multi-Account                             | ✅ (all online)                        | ✅ (all online)                 | ❌                |
+| Multi-Language                            | ❌                                     | ❌                              | ✅                |
+| Invisible Cryptography                    | ⚠️[fn:1]                                   | ❌                              | ⚠️                |
+| Emoji and Image Packs                     | ⚠️ (render only)                       | 🤷                              | 🤷                |
+| Simplified Sliding Sync                   | ❌                                     | 🤷                              | ✅                |
+|-------------------------------------------+----------------------------------------+---------------------------------+-------------------|
+| Device verification, key backup, recovery | ✅                                     | ❌                              | ✅                |
+| Encryption-at-rest for keys               | ❌ (issue #1)                          | ❌                              | ✅                |
+| Message layout                            | Styles and custom formats              | Presets and custom formats      | ❌ custom formats |
+| Per-room message style                    | ❌ (global only)                       | ✅                              | ❌                |
+| Formatted/rich messages                   | HTML via =shr=                           | HTML via =shr=                    | ✅                |
+| Composing markup                          | Subset (code, bold, italic, links)     | Org-mode compose                | Rich-text editor  |
+| Send region as code block                 | ✅ (mode-derived, from any buffer)     | ❌                              | ❌                |
+| Replies, reactions, edits, redactions     | ✅                                     | ✅                              | ✅                |
+| Edit history / raw event inspect          | ✅ (edit history, inspect props)       | ⚠️ (inspect only)               | ⚠️ (inspect only) |
+| Drafts                                    | ✅ (survive buffer kill)               | ⚠️ (history only)               | ✅                |
+| Media and files                           | Inline images/video, files, drag-drop  | Inline images, files, drag-drop | Native            |
+| Dired and buffer-file attach              | ✅ (dired attach/send, buffer-file)    | ❌                              | ❌                |
+| Image viewer / gallery                    | ✅ (picture walk, zoom, open original) | ⚠️ (scale/full-size only)       | ✅                |
+| Media cache and background fetch          | ✅ (disk cache, dired view, backfill)  | ❌ (on demand only)             | ✅                |
+| Voice messages                            | Playback only                          | ❌                              | ✅                |
+| Polls                                     | ⚠️ (experimental)                      | ❌                              | ✅                |
+| Pinned messages                           | ✅                                     | ❌                              | ✅                |
+| Forward messages                          | ✅                                     | ❌                              | ✅                |
+| In-room message search                    | ❌[fn:2]                                   | ✅                              | ✅                |
+| Room directory                            | ❌ (space browser only)                | ✅                              | ✅                |
+| Room upgrades                             | ✅                                     | ⚠️ (join link)                  | ✅                |
+| Notifications                             | alert.el; native Android               | Emacs notifications (D-Bus)     | Native            |
+| Per-room notification settings            | ✅                                     | ✅                              | ✅                |
+| Cross-device alert cleanup                | ✅ (clears when read elsewhere)        | ❌                              | 🤷                |
+| Read receipts                             | ✅ (private default)                   | ✅                              | ✅                |
+| Typing notifications                      | ❌                                     | ✅                              | ✅                |
+| Mention completion                        | ✅                                     | ✅                              | ✅                |
+| Org-mode integration                      | Links, capture                         | Org compose                     | ❌                |
+| Screenshot/anonymous mode                 | ✅                                     | ❌                              | ❌                |
+| Session persistence and auto-restart      | ✅                                     | ⚠️ (optional save, no restart)  | ✅                |
+| Touch / narrow-screen UI                  | ⚠️ (experimental)                      | ❌                              | ✅                |
+| Platforms                                 | Emacs (including Android port)         | Emacs                           | iOS, Android      |
+
+** Footnotes
+[fn:1] Cross-signing, secret storage and key backup are set up automatically on first login, and a re-login silently adopts the stored recovery key. Device verification still needs the emoji compare, and the recovery key is shown once rather than tucked away — the setup work is taken off the user's hands, the security states stay visible.
+
+
+[fn:2] Server-side search cannot see encrypted messages, and we mostly target encrypted rooms, so it would be a gimmick there — history has to be fetched and searched locally anyway. Server-side search will probably come for unencrypted rooms if/when there are local search helpers beyond plain Emacs search over the loaded scrollback.
