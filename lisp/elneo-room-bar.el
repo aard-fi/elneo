@@ -39,6 +39,13 @@
 ;; elneo-session-status turns the third controls row into the status
 ;; view; elneo-verify loads only when the session is in question.
 (declare-function elneo-session-status "elneo-verify" (profile))
+(declare-function touch-screen-scroll "touch-screen" (event))
+(defvar touch-screen-current-tool nil)
+
+;; Eyebrowse snapshots windows with `window-state-get' WRITABLE non-nil;
+;; without an entry here the shape parameter is dropped on save and every
+;; restored bar window is needlessly rebuilt.
+(add-to-list 'window-persistent-parameters '(elneo-room-bar-shape . writable))
 
 (defgroup elneo-ui nil
   "Matrix client UI."
@@ -68,6 +75,13 @@
 The rail shows one row per room — avatar initial plus unread badge
 — with no names, previews or controls; `w' in the bar (or the «
 handle) toggles between it and the full bar."
+  :type 'integer
+  :group 'elneo-ui)
+
+(defcustom elneo-room-bar-swipe-threshold 40
+  "Pixels a horizontal touch swipe on the room bar must pass to act.
+Swiping left pages down; swiping right jumps to the top.  Vertical
+touch drags in the bar keep their normal scrolling."
   :type 'integer
   :group 'elneo-ui)
 
@@ -330,6 +344,11 @@ process is gone (``offline''), or it is alive but cannot sync
 (defvar-local elneo-room-bar--state nil
   "Current bar shape on the bar buffer: `rail' or `wide' (nil: wide).")
 
+(defvar elneo-room-bar--swipe-state nil
+  "Active room-bar touch swipe: (TOOL . STATE) or nil.
+TOOL is the `touch-screen-current-tool' list the state belongs to;
+see `elneo-room-bar--swipe-step' for STATE.")
+
 ;; Assigned with setq (defvar declared above the block): a plain
 ;; `defvar' with an initial value keeps the OLD keymap object when the
 ;; file is reloaded, leaving existing bar buffers with stale bindings.
@@ -370,6 +389,7 @@ process is gone (``offline''), or it is alive but cannot sync
         ;; ROADMAP re-scoped that to bar narrowing); `F` stays reserved for
         ;; folders (spaces eventually).
         (define-key map (kbd "<mouse-1>") #'elneo-room-bar--mouse-1)
+        (define-key map [touchscreen-scroll] #'elneo-room-bar--touch-scroll)
         (define-key map (kbd "q") #'bury-buffer)
         map))
 
@@ -399,14 +419,20 @@ workspace is not found here."
        (cl-find-if (lambda (w) (eq (window-buffer w) elneo-room-bar--buffer))
                    (window-list (or frame (selected-frame)) 'no-minibuf))))
 
+(defun elneo-room-bar--state-symbol ()
+  "The bar's effective shape: `rail' or `wide'."
+  (if (and (buffer-live-p elneo-room-bar--buffer)
+           (with-current-buffer elneo-room-bar--buffer
+             (eq elneo-room-bar--state 'rail)))
+      'rail
+    'wide))
+
 (defun elneo-room-bar--width ()
   "Columns for a newly displayed bar window, per the bar buffer's state.
 The rail is deliberately narrow; everything else is the full
 `elneo-room-bar-width' (nil state — a bar without one yet — is the
 wide bar)."
-  (if (and (buffer-live-p elneo-room-bar--buffer)
-           (with-current-buffer elneo-room-bar--buffer
-             (eq elneo-room-bar--state 'rail)))
+  (if (eq (elneo-room-bar--state-symbol) 'rail)
       elneo-room-bar-rail-width
     elneo-room-bar-width))
 
@@ -435,16 +461,22 @@ on the chosen side (for example a user-pinned non-bar one),
                         `(window-height . ,elneo-room-bar-height)
                       `(window-width . ,(elneo-room-bar--width))))
          (frame (if (frame-live-p frame) frame (selected-frame))))
-    (or (elneo-room-bar--window-in-frame frame)
-        (let ((window (if (eq frame (selected-frame))
-                          (display-buffer-in-side-window
-                           buffer (cons size-spec specs))
-                        (with-selected-frame frame
-                          (display-buffer-in-side-window
-                           buffer (cons size-spec specs))))))
+    (let* ((existing (elneo-room-bar--window-in-frame frame))
+           (window
+            (or existing
+                (if (eq frame (selected-frame))
+                    (display-buffer-in-side-window
+                     buffer (cons size-spec specs))
+                  (with-selected-frame frame
+                    (display-buffer-in-side-window
+                     buffer (cons size-spec specs)))))))
+      (when (window-live-p window)
+        (set-window-parameter window 'elneo-room-bar-shape
+                              (elneo-room-bar--state-symbol))
+        (unless existing
           (set-window-dedicated-p window t)
-          (set-window-prev-buffers window nil)
-          window))))
+          (set-window-prev-buffers window nil)))
+      window)))
 
 (defun elneo-room-bar-visible-p ()
   "Non-nil when the room bar window is displayed on screen.
@@ -547,6 +579,131 @@ window; the next `elneo-room-bar-show' on its frame fixes it."
                  (eq elneo-room-bar--state 'rail))
                "folded to the rail" "expanded")))
 
+(defun elneo-room-bar-revealable-p ()
+  "Non-nil when `elneo-room-bar-reveal' would change the bar.
+Hidden or rail-folded bars are revealable; a visible wide bar is
+left alone."
+  (or (not (buffer-live-p elneo-room-bar--buffer))
+      (null (elneo-room-bar--window-in-frame))
+      (with-current-buffer elneo-room-bar--buffer
+        (eq elneo-room-bar--state 'rail))))
+
+(defvar elneo-room-bar--dismiss-frame nil
+  "Frame whose pulled-out bar is waiting for the current command to end.")
+
+(defun elneo-room-bar--pull-active-p ()
+  "Non-nil while a pulled-out bar is waiting for dismissal."
+  (cl-some (lambda (frame)
+             (frame-parameter frame 'elneo-room-bar-pull))
+           (frame-list)))
+
+(defun elneo-room-bar--ignore-command-p ()
+  "Non-nil when `this-command' should not dismiss a pulled-out bar.
+Scrolling, window drags and transient-map lambdas are left alone:
+they can span many commands, and deleting the bar window in the
+middle of one breaks the operation and can leave it retrying a dead
+window."
+  (or (not (symbolp this-command))
+      (memq this-command '(ignore touch-screen-scroll
+                                  elneo-room--touch-scroll))
+      (string-prefix-p "mouse-drag-" (symbol-name this-command))
+      (get this-command 'scroll-command)
+      (bound-and-true-p track-mouse)))
+
+(defun elneo-room-bar--on-pre-command ()
+  "Queue FRAME's pulled-out bar to go back after this command.
+The command still sees the bar, so a tap on it can open a room
+before the bar folds or hides.  Active touch gestures and commands
+that drag or scroll are left alone: deleting the bar window under
+them breaks the rest of the gesture."
+  (unless (elneo-room-bar--pull-active-p)
+    (remove-hook 'pre-command-hook #'elneo-room-bar--on-pre-command))
+  (let* ((frame (selected-frame))
+         (pull (frame-parameter frame 'elneo-room-bar-pull)))
+    (when (and pull
+               (not (and (boundp 'touch-screen-current-tool)
+                         touch-screen-current-tool))
+               (not (elneo-room-bar--ignore-command-p)))
+      (setq elneo-room-bar--dismiss-frame frame)
+      (add-hook 'post-command-hook
+                #'elneo-room-bar--dismiss-after-command))))
+
+(defun elneo-room-bar--note-pull (frame origin state)
+  "Record that FRAME's bar was pulled out from ORIGIN and shape STATE."
+  (set-frame-parameter frame 'elneo-room-bar-pull (list origin state))
+  (add-hook 'pre-command-hook #'elneo-room-bar--on-pre-command))
+
+(defun elneo-room-bar--restore-state (state)
+  "Restore the bar buffer's shape to STATE when it differs."
+  (when (and (buffer-live-p elneo-room-bar--buffer)
+             (not (eq state
+                      (with-current-buffer elneo-room-bar--buffer
+                        elneo-room-bar--state))))
+    (with-current-buffer elneo-room-bar--buffer
+      (setq elneo-room-bar--state state))
+    (elneo-room-bar-refresh-full)))
+
+(defun elneo-room-bar--dismiss-pull (frame origin state)
+  "Undo FRAME's bar pull, restoring ORIGIN and shape STATE."
+  (cond
+   ((eq origin 'hidden)
+    (let ((window (elneo-room-bar--window-in-frame frame)))
+      (when window (delete-window window)))
+    (elneo-room-bar--restore-state state))
+   ((eq origin 'rail)
+    (when (buffer-live-p elneo-room-bar--buffer)
+      (with-current-buffer elneo-room-bar--buffer
+        (when (eq elneo-room-bar--state 'wide)
+          (let ((inhibit-message t))
+            (elneo-room-bar-toggle-state 'rail))))))))
+
+(defun elneo-room-bar--dismiss-after-command ()
+  "Restore a pulled-out bar now that the input has run."
+  (remove-hook 'post-command-hook
+               #'elneo-room-bar--dismiss-after-command)
+  (unwind-protect
+      (let ((frame elneo-room-bar--dismiss-frame))
+        (setq elneo-room-bar--dismiss-frame nil)
+        (when (and (frame-live-p frame)
+                   (not (bound-and-true-p track-mouse)))
+          (let ((pull (frame-parameter frame 'elneo-room-bar-pull)))
+            (when pull
+              (set-frame-parameter frame 'elneo-room-bar-pull nil)
+              (elneo-room-bar--dismiss-pull
+               frame (nth 0 pull) (nth 1 pull))))))
+    (unless (elneo-room-bar--pull-active-p)
+      (remove-hook 'pre-command-hook #'elneo-room-bar--on-pre-command))))
+
+(defun elneo-room-bar-reveal (&optional frame)
+  "Show the room bar, expanding a folded rail to the wide bar.
+A hidden bar is shown wide; a visible rail is expanded.  Return
+non-nil when the bar changed, nil when it was already wide.  FRAME
+defaults to the selected frame; the revealed bar reverts to its old
+shape after the next non-scrolling command in FRAME."
+  (interactive)
+  (elneo-room-bar--ensure)
+  (let* ((frame (if (frame-live-p frame) frame (selected-frame)))
+         (window (elneo-room-bar--window-in-frame frame)))
+    (cond
+     ((null window)
+      (let ((changed nil)
+            (state nil))
+        (with-current-buffer elneo-room-bar--buffer
+          (setq state (if (eq elneo-room-bar--state 'rail) 'rail 'wide))
+          (unless (eq elneo-room-bar--state 'wide)
+            (setq elneo-room-bar--state 'wide)
+            (setq changed t)))
+        (when changed (elneo-room-bar-refresh-full))
+        (elneo-room-bar--display-buffer frame)
+        (elneo-room-bar--note-pull frame 'hidden state))
+      t)
+     ((with-current-buffer elneo-room-bar--buffer
+        (eq elneo-room-bar--state 'rail))
+      (elneo-room-bar-toggle-state 'wide)
+      (elneo-room-bar--note-pull frame 'rail 'rail)
+      t)
+     (t nil))))
+
 (defun elneo-room-bar--set-shape (shape)
   "Move the bar to SHAPE unless it already sits there.
 Repeats are ignored: every shape change re-displays the bar
@@ -560,6 +717,28 @@ windows, and selection events arrive more than once per switch."
       (let ((inhibit-message t))
         (elneo-room-bar-toggle-state shape)))))
 
+(defun elneo-room-bar--sync-visible ()
+  "Re-display visible bar windows whose shape no longer matches the buffer.
+A window configuration switcher (eyebrowse) restores a workspace's
+saved window geometry, while the bar's shape lives on the shared
+buffer.  Displayed windows record their shape in the
+`elneo-room-bar-shape' window parameter so a restored window is
+recognized and rebuilt at the current shape, while a manual resize
+is left alone."
+  (when (and (buffer-live-p elneo-room-bar--buffer)
+             (not (and (boundp 'touch-screen-current-tool)
+                       touch-screen-current-tool))
+             (not (bound-and-true-p track-mouse)))
+    (let ((shape (elneo-room-bar--state-symbol)))
+      (when (cl-some (lambda (window)
+                       (not (eq (window-parameter
+                                 window 'elneo-room-bar-shape)
+                                shape)))
+                     (get-buffer-window-list elneo-room-bar--buffer
+                                             'no-minibuf 'visible))
+        (let ((inhibit-message t))
+          (elneo-room-bar-toggle-state shape))))))
+
 (defun elneo-room-bar--on-selection-change ()
   "Expand the bar while its own window is selected, fold it otherwise.
 Runs from `post-command-hook' (see `elneo-room-bar-auto-expand').
@@ -567,7 +746,8 @@ Only a move to a different window re-shapes the bar, so a manual
 toggle in the bar survives until the next switch.  A minibuffer
 prompt does not count as working in another window, and a bar that
 is not visible on the selected frame is left alone; a missing bar
-is never created here."
+is never created here.  Also corrects windows restored at the wrong
+shape by a window configuration switcher."
   (when (and elneo-room-bar-auto-expand
              (not (active-minibuffer-window)))
     (let ((window (selected-window)))
@@ -576,7 +756,8 @@ is never created here."
         (let ((bar (elneo-room-bar--window-in-frame (selected-frame))))
           (when bar
             (elneo-room-bar--set-shape
-             (if (eq window bar) 'wide 'rail))))))))
+             (if (eq window bar) 'wide 'rail)))))))
+  (elneo-room-bar--sync-visible))
 
 (defun elneo-room-bar-toggle-auto-expand (&optional arg)
   "Toggle `elneo-room-bar-auto-expand'.
@@ -1649,6 +1830,105 @@ state persists for the next time grouped view comes on."
              ('open "open the room")
              ('double "open on a double click")
              (_ "only move point"))))
+
+(defvar elneo-room-bar--in-touch-scroll nil
+  "Non-nil while the bar delegates a touch event to the default handler.")
+
+(defun elneo-room-bar--swipe-step (state dx dy threshold)
+  "Advance a room-bar horizontal swipe by DX DY pixels.
+STATE is nil, `delegated', `done', or (DIR H V).  DIR is 1 for a
+leftward swipe and -1 for a rightward one, H signed horizontal
+travel, V absolute vertical travel.  THRESHOLD is the swipe threshold
+in pixels.  Return (NEXT . ACTION); ACTION is `delegate', `continue',
+`consume', `page-down' or `top'."
+  (cond
+   ((eq state 'delegated)
+    (cons 'delegated 'delegate))
+   ((eq state 'done)
+    (cons 'done 'consume))
+   (t
+    (let* ((starting (null state))
+           (dir (if starting (if (> dx 0) 1 -1) (nth 0 state)))
+           (h (+ (if starting 0 (nth 1 state)) dx))
+           (v (+ (if starting 0 (nth 2 state)) (abs dy)))
+           (travel (* dir h)))
+      (cond
+       ((or (<= travel 0) (<= travel v))
+        (cons 'delegated 'delegate))
+       ((>= travel threshold)
+        (if (< dir 0)
+            (cons 'done 'top)
+          (cons 'done 'page-down)))
+       (t
+        (cons (list dir h v) 'continue)))))))
+
+(defun elneo-room-bar--touch-scroll-default (event)
+  "Run the default touch scroll handler for EVENT."
+  (when (fboundp 'touch-screen-scroll)
+    (let ((elneo-room-bar--in-touch-scroll t))
+      (touch-screen-scroll event))))
+
+(defun elneo-room-bar--scroll-page (window)
+  "Scroll room-bar WINDOW down by one page."
+  (with-selected-window window
+    (condition-case nil
+        (scroll-up-command)
+      ((beginning-of-buffer end-of-buffer) nil))))
+
+(defun elneo-room-bar--scroll-top (window)
+  "Show the top of the room bar in WINDOW."
+  (with-selected-window window
+    (goto-char (point-min))
+    (set-window-start window (point-min) t)))
+
+(defun elneo-room-bar--touch-scroll (event)
+  "Handle touch scrolling in the room bar.
+Horizontal swipes page through the room list: swiping left pages
+down and swiping right jumps to the top.  Vertical drags keep their
+normal scrolling."
+  (interactive "e")
+  (let* ((window (nth 1 event))
+         (dx (nth 2 event))
+         (dy (nth 3 event))
+         (tool (and (boundp 'touch-screen-current-tool)
+                    touch-screen-current-tool))
+         (tracked (car-safe elneo-room-bar--swipe-state))
+         (state (and (eq tracked tool)
+                     (cdr-safe elneo-room-bar--swipe-state))))
+    (if (or (null tool)
+            (not (windowp window))
+            (not (buffer-live-p elneo-room-bar--buffer))
+            (not (eq (window-buffer window) elneo-room-bar--buffer)))
+        (elneo-room-bar--touch-scroll-default event)
+      (pcase-let ((`(,next . ,action)
+                   (elneo-room-bar--swipe-step
+                    state dx dy
+                    elneo-room-bar-swipe-threshold)))
+        (setq elneo-room-bar--swipe-state (cons tool next))
+        (pcase action
+          ('delegate (elneo-room-bar--touch-scroll-default event))
+          ('page-down (elneo-room-bar--scroll-page window))
+          ('top (elneo-room-bar--scroll-top window))
+          ('continue nil)
+          ('consume nil))))))
+
+(defun elneo-room-bar--touch-scroll-around (function event)
+  "Route touch scrolls on the room bar to `elneo-room-bar--touch-scroll'.
+FUNCTION is the original `touch-screen-scroll'; EVENT is the scroll
+event.  Other windows delegate to FUNCTION."
+  (let ((window (nth 1 event)))
+    (if (and (not elneo-room-bar--in-touch-scroll)
+             (windowp window)
+             (buffer-live-p elneo-room-bar--buffer)
+             (eq (window-buffer window) elneo-room-bar--buffer))
+        (elneo-room-bar--touch-scroll event)
+      (funcall function event))))
+
+(with-eval-after-load 'touch-screen
+  (unless (advice-member-p #'elneo-room-bar--touch-scroll-around
+                           'touch-screen-scroll)
+    (advice-add 'touch-screen-scroll :around
+                #'elneo-room-bar--touch-scroll-around)))
 
 (defun elneo-room-bar--mouse-1 (event)
   "Act on a mouse-1 click EVENT per `elneo-room-bar-click-action'.

@@ -195,6 +195,8 @@ Rows carry unread counts, the =👤= direct-message badge, 🔔 on rooms with un
 
 The rest is keys, telega's rootbuf ones where they translate: =J= joins by =matrix.to= link, room id or alias, =N= / =+= create a room (name, optional alias, public?, topic), =K= leaves the room at point (asks first; on an invite it declines), =u= / =@= jump to the next room with unread messages / unread mentions, =r= marks the room at point read (the same on =R=), =S= cycles the sort (alias =\\=), =s= searches room names, =a= filters by account, =d= between everything / DMs only / rooms only, =G= toggles grouped-by-account, =p= the preview style, =v= the avatar column, =k= the mouse click behavior, =i= the room's settings view, =b= the space page of a space row, =m= the options transient (from a room buffer the same menu is =C-c C-b=; =b= inside it toggles the bar itself), =g= refreshes.  The full table is under [[#room-bar][Room bar]].
 
+On touch screens, horizontal swipes on the bar page through the room list — left pages down and right jumps to the top (=elneo-room-bar-swipe-threshold=, default 40 px).  In a room, dragging right past the left scroll limit pulls the bar out: =elneo-room-pull-reveal= defaults to =auto= (Android only), desktops can opt in with =t=, and a bar that is already wide is left alone.  The revealed bar lasts for the next non-scrolling command, so a tap on it opens a room before it folds away.
+
 Direct rooms come from =M-x elneo-room-start-dm= — a private, encrypted DM with the picked user (roster completion in a room buffer, a typed id elsewhere), opened right away.  The daemon files direct rooms under =m.direct= in both directions, which is what the =👤= badge and the =d= filter read.
 
 ** Sending files

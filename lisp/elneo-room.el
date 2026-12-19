@@ -433,6 +433,27 @@ parent that is not loaded yet."
   :group 'elneo-room
   :type 'integer)
 
+(defcustom elneo-room-pull-reveal 'auto
+  "When a left-limit touch drag may pull the room bar out.
+`auto' enables the gesture on Android and leaves it off elsewhere;
+t enables it wherever `touchscreen-scroll' events arrive; nil
+disables it.  A visible wide bar is never folded or hidden by the
+gesture — only a hidden bar or a rail is shown or expanded, then
+reverted after the next non-scrolling command in the frame."
+  :group 'elneo-room
+  :type '(choice (const :tag "Android only" auto)
+                 (const :tag "Enable everywhere" t)
+                 (const :tag "Disable" nil)))
+
+(defcustom elneo-room-pull-reveal-threshold 40
+  "Pixels a left-to-right drag must pass at the left limit to reveal the bar.
+The gesture is recognized only when the room window is already at
+its left scroll limit and the bar is hidden or folded to the rail;
+vertical scrolling and drags away from the limit keep their normal
+touch behavior."
+  :group 'elneo-room
+  :type 'integer)
+
 ;; Declared separately and assigned with setq: a plain `defvar' with an
 ;; initial value keeps the OLD keymap object when the file is reloaded,
 ;; leaving existing buffers without the current bindings.
@@ -516,6 +537,8 @@ parent that is not loaded yet."
         ;; global state, so it works from a chat buffer too.  C-c C-o is
         ;; reserved for telega's chatbuf input options.
         (define-key map (kbd "C-c C-b") #'elneo-room-bar-options)
+        ;; Touch drag past the left scroll limit reveals the room bar.
+        (define-key map [touchscreen-scroll] #'elneo-room--touch-scroll)
         map))
 
 (defvar elneo-room--buffers (make-hash-table :test 'equal)
@@ -618,6 +641,10 @@ because a window is reused, not replaced."
 (declare-function elneo-space-browse "elneo-space" (profile room-id))
 (declare-function elneo-room-bar-find-display "elneo-room-bar" ())
 (declare-function elneo-room-bar-options "elneo-room-bar" ())
+(declare-function elneo-room-bar-reveal "elneo-room-bar" (&optional frame))
+(declare-function elneo-room-bar-revealable-p "elneo-room-bar" ())
+(declare-function touch-screen-scroll "touch-screen" (event))
+(defvar touch-screen-current-tool nil)
 (declare-function elneo-room-actions-dispatch "elneo-transient" ())
 (declare-function elneo-dired-pick-for-buffer "elneo-dired"
                   (room-buffer dir))
@@ -959,6 +986,86 @@ Installed buffer-locally as `make-cursor-line-fully-visible'.  Nil at
 the view back after a scroll (Emacs bug#82015)."
   (with-current-buffer (window-buffer window)
     (< (window-point window) (point-max))))
+
+(defvar-local elneo-room--pull-state nil
+  "Active room-bar pull gesture: (TOOL . STATE) or nil.
+TOOL is the `touch-screen-current-tool' list the state belongs to;
+STATE is nil, (H . V) with accumulated pixels, or `done'.")
+
+(defun elneo-room--pull-step (state dx dy at-left threshold)
+  "Advance a room-bar pull gesture by DX DY pixels.
+STATE is nil, (H . V) or `done'.  AT-LEFT is non-nil when the
+window cannot scroll left any further.  THRESHOLD is in pixels.
+Return (NEXT-STATE . ACTION); ACTION is `delegate', `continue',
+`pull' or `consume'."
+  (cond
+   ((eq state 'done)
+    (cons 'done 'consume))
+   ((null state)
+    (if (and at-left (< dx 0) (> (abs dx) (abs dy)))
+        (let ((h (- dx))
+              (v (abs dy)))
+          (if (>= h threshold)
+              (cons 'done 'pull)
+            (cons (cons h v) 'continue)))
+      (cons nil 'delegate)))
+   (t
+    (let* ((h (- (car state) dx))
+           (v (+ (cdr state) (abs dy))))
+      (cond
+       ((or (<= h 0) (<= h v))
+        (cons nil 'delegate))
+       ((>= h threshold)
+        (cons 'done 'pull))
+       (t
+        (cons (cons h v) 'continue)))))))
+
+(defun elneo-room--touch-scroll-default (event)
+  "Run the default touch scroll handler for EVENT."
+  (when (fboundp 'touch-screen-scroll)
+    (touch-screen-scroll event)))
+
+(defun elneo-room--pull-reveal-enabled-p ()
+  "Non-nil when `elneo-room-pull-reveal' enables the pull gesture."
+  (if (eq elneo-room-pull-reveal 'auto)
+      (featurep 'android)
+    elneo-room-pull-reveal))
+
+(defun elneo-room--touch-scroll (event)
+  "Handle touch scrolling in a room buffer.
+A left-to-right drag that starts at the room window's left scroll
+limit and continues for `elneo-room-pull-reveal-threshold' pixels
+reveals the room bar and consumes the rest of the gesture; every
+other gesture scrolls normally with `touch-screen-scroll'."
+  (interactive "e")
+  (let* ((window (nth 1 event))
+         (dx (nth 2 event))
+         (dy (nth 3 event))
+         (tool (and (boundp 'touch-screen-current-tool)
+                    touch-screen-current-tool))
+         (tracked (car-safe elneo-room--pull-state))
+         (state (and (eq tracked tool)
+                     (cdr-safe elneo-room--pull-state))))
+    (if (or (not (elneo-room--pull-reveal-enabled-p))
+            (null tool)
+            (not (windowp window))
+            (not (eq (window-buffer window) (current-buffer))))
+        (elneo-room--touch-scroll-default event)
+      (let ((at-left
+             (and (fboundp 'elneo-room-bar-revealable-p)
+                  (elneo-room-bar-revealable-p)
+                  (zerop (window-hscroll window))
+                  (zerop (or (nth 7 tool) 0)))))
+        (pcase-let ((`(,next . ,action)
+                     (elneo-room--pull-step
+                      state dx dy at-left
+                      elneo-room-pull-reveal-threshold)))
+          (setq elneo-room--pull-state (cons tool next))
+          (pcase action
+            ('pull (elneo-room-bar-reveal (window-frame window)))
+            ('delegate (elneo-room--touch-scroll-default event))
+            ('continue nil)
+            ('consume nil)))))))
 
 (define-derived-mode elneo-room-mode fundamental-mode "Matrix Room"
   "Major mode for a Matrix room buffer.
