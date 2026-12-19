@@ -193,6 +193,11 @@
           (goto-char (point-min))
           (mx-check "a reaction line renders in the view"
                     (and (search-forward "👍" nil t) t) t)
+          (mx-check "a reaction update mirrors into the view's seen plist"
+                    (plist-get (gethash "$live1" elneo-room--seen)
+                               :reactions)
+                    (list (list :key "👍" :count 1 :own nil
+                                :user-id "@b:mx.org")))
           ;; edits re-render inside the view
           (elneo-thread--on-edited
            (list :profile "mxtest" :room-id "!r:mxtest.org"

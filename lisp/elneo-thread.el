@@ -299,8 +299,7 @@ placeholder (never registered: there is no id to reply to)."
           (plist-put msg :thread-root nil)
           (let ((body-anchor (elneo-room--insert-message msg layout)))
             (elneo-room--stamp-message-block
-             id (plist-get msg :ts) msg (plist-get msg :reactions)
-             start body-anchor layout))
+             id (plist-get msg :ts) msg start body-anchor layout))
           (elneo-room--tint-thread
            start (point)
            (when elneo-room-thread-colors
@@ -354,7 +353,7 @@ consumer handles room buffers, this one never calls it."
         (when (and elneo-room--backfilled
                    (hash-table-p elneo-room--reactions)
                    (gethash event-id elneo-room--seen))
-          (puthash event-id entries elneo-room--reactions)
+          (elneo-room--record-reactions event-id entries)
           (when (elneo-room--msg-block-bounds event-id)
             (elneo-room--replace-reaction-line event-id entries)))))))
 

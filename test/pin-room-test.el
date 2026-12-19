@@ -106,9 +106,8 @@
     (goto-char (point-min))
     (let ((inhibit-read-only t)
           (elneo-room--pinned '("$k")))
-      (elneo-room--insert-status-marks
-       (list :event-id "$k" :edited t :pending nil :send-failed nil)
-       (point-min))
+      (elneo-room--insert-status-riders
+       (list :event-id "$k" :edited t :pending nil :send-failed nil))
       (mx-check "synthetic rider: (edited) then [pinned]"
                 (progn
                   (goto-char (point-min))

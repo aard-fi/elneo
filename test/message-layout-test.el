@@ -77,13 +77,16 @@
 
   (defun mx-layout-block (msg layout &optional reactions)
     "Insert MSG with LAYOUT at point and stamp it as one block.
+REACTIONS, when non-nil, replaces MSG's reactions for this render.
 Returns the body anchor."
+    (when reactions
+      (setq msg (plist-put (copy-sequence msg) :reactions reactions)))
     (puthash (plist-get msg :event-id) msg elneo-room--seen)
     (let* ((start (point))
            (anchor (elneo-room--insert-message msg layout))
            (inhibit-read-only t))
       (elneo-room--stamp-message-block
-       (plist-get msg :event-id) (plist-get msg :ts) msg reactions
+       (plist-get msg :event-id) (plist-get msg :ts) msg
        start anchor layout)
       anchor))
 
@@ -336,7 +339,7 @@ Returns the body anchor."
                  (anchor (elneo-room--insert-message msg layout))
                  (inhibit-read-only t))
             (elneo-room--stamp-message-block
-             "$pic" mx-ts msg nil start anchor layout)
+             "$pic" mx-ts msg start anchor layout)
             (mx-check "l2 block: wrap-prefix uses the layout indent"
                       (get-text-property start 'wrap-prefix)
                       "")
@@ -1645,6 +1648,69 @@ Returns the body anchor."
                                          '((:key "👎" :count 1)))
                               (list :layout layout :reactions nil))
                         ""))))
+      (kill-buffer buf)))
+
+  ;; ---- F2a: classic template through the engine ----
+
+  ;; The read check stays outside the block's tint and read-dim spans.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$p" "seen" :thread-root "$root"
+                            :read-check t :read-by '("@bob:hs"))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (goto-char (point-min))
+          (search-forward "seen")
+          (let* ((body-pos (1- (point)))
+                 (body-face (get-text-property body-pos 'face))
+                 (faces (if (listp body-face) body-face (list body-face)))
+                 (check-pos (progn (search-forward "✓✓")
+                                   (match-beginning 0))))
+            (mx-check "f2a classic: riders stay tinted and read-dimmed"
+                      (list (and (memq 'elneo-room-thread faces) t)
+                            (and (memq 'elneo-room-read faces) t))
+                      (list t t))
+            (mx-check "f2a classic: read check stays outside the dim pass"
+                      (get-text-property check-pos 'face)
+                      'elneo-room-read)))
+      (kill-buffer buf)))
+
+  ;; A block re-render keeps the reaction row from the reactions hash.
+  (let ((buf (mx-room-with (list (mx-msg "$p" "hello")))))
+    (unwind-protect
+        (with-current-buffer buf
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :reactions '((:key "👍" :count 1))))
+          (elneo-room--on-edited
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :body "new body" :msgtype "m.text"
+                 :media nil))
+          (mx-check "f2a replace: hash reaction row survives re-render"
+                    (list (mx-text-count "new body")
+                          (mx-text-count "‹ 👍"))
+                    (list 1 1)))
+      (kill-buffer buf)))
+
+  ;; Clearing all reactions also clears the seen entry, so a rebuild
+  ;; does not resurrect the removed row.
+  (let ((buf (mx-room-with
+              (list (mx-msg "$p" "hello"
+                            :reactions '((:key "👍" :count 1)))))))
+    (unwind-protect
+        (with-current-buffer buf
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :reactions nil))
+          (mx-check "f2a reaction clear: seen plist drops reactions"
+                    (plist-get (gethash "$p" elneo-room--seen) :reactions)
+                    nil)
+          (cl-letf (((symbol-function 'elneo-room-get)
+                     (lambda (&rest _)
+                       (list :display-name "Test"
+                             :room-id "!r:mxtest.org"))))
+            (elneo-room--rebuild))
+          (mx-check "f2a reaction clear: rebuild keeps the row gone"
+                    (mx-text-count "‹") 0))
       (kill-buffer buf)))
 
   ;; ---- thread root through the public open path ----

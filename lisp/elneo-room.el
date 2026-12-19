@@ -2302,14 +2302,19 @@ survive — `elneo-room--render-first-page' re-lays them."
          (entries
           (delq nil
                 (mapcar (lambda (id)
-                          (let* ((msg (copy-sequence
-                                       (gethash id elneo-room--seen)))
-                                 (reacts (and (hash-table-p
-                                               elneo-room--reactions)
-                                              (gethash id
-                                                       elneo-room--reactions))))
-                            (when reacts
-                              (plist-put msg :reactions reacts))
+                          (let ((msg (copy-sequence
+                                      (gethash id elneo-room--seen))))
+                            ;; A cleared reaction row (a present nil
+                            ;; entry) must not come back from the stale
+                            ;; plist; absent entries leave the shape
+                            ;; untouched.
+                            (when (hash-table-p elneo-room--reactions)
+                              (let* ((missing (make-symbol "missing"))
+                                     (reacts (gethash id
+                                                      elneo-room--reactions
+                                                      missing)))
+                                (unless (eq reacts missing)
+                                  (plist-put msg :reactions reacts))))
                             msg))
                         (elneo-room--ordered-event-ids)))))
     (elneo-room--render-first-page
@@ -2804,32 +2809,18 @@ name line and the per-message markers are the callers'."
   (when (plist-get msg :read-check)
     (insert (propertize " ✓✓" 'face 'elneo-room-read))))
 
-(defun elneo-room--insert-status-marks (msg line-beg)
-  "Insert message plist MSG's status riders at point.
-The block starts at LINE-BEG.  The per-message marks ride after the
-body in this order: the trust mark, (edited), [pinned], the ⏱/✗
-send lifecycle; then the thread tint and the read-dim/✓✓ pass take
-the block's span.  The trailing newline is the caller's."
-  (elneo-room--insert-status-riders msg)
-  ;; Thread reply tint (MSC3440): the whole block takes the thread
-  ;; face under its own styling — and, with `elneo-room-thread-colors'
-  ;; on, the thread's own faint hue.  This runs BEFORE the read-dim
-  ;; pass below, so a read block keeps the dim instead of trading
-  ;; it for the tint.
+(defun elneo-room--apply-block-marks (msg beg end)
+  "Apply MSG's thread tint and read dim to BEG..END.
+The thread tint runs first so a read block keeps the dim instead of
+trading it for the tint; the caller adds ✓✓ after this span."
   (when (and (plist-get msg :thread-root)
              (memq elneo-room-thread-marks '(tint both)))
     (elneo-room--tint-thread
-     line-beg (point)
+     beg end
      (when elneo-room-thread-colors
        (elneo-room--thread-tint-face (plist-get msg :thread-root)))))
-  ;; Other members' read receipts (`elneo-room--apply-read-marks'
-  ;; recomputes the flags in the seen plist): `dim'/`both' styles dim
-  ;; the whole read block; `check'/`both' put ✓✓ on the newest read
-  ;; own message.  Dimming first, so the check itself is only the
-  ;; read face, not dimmed on top of itself.
   (when (plist-get msg :read-by)
-    (elneo-room--dim-faces line-beg (point)))
-  (elneo-room--insert-read-check msg))
+    (elneo-room--dim-faces beg end)))
 
 ;;; Message format engine (internal)
 
@@ -3027,6 +3018,53 @@ need them."
                                (plist-get node :name)))
     (funcall (cdr entry) node msg context)))
 
+(defconst elneo-room--format-classic "%a%t%h%n%q%b%s%c\n%p%r"
+  "Format string reproducing the classic single-line message layout.")
+
+(defconst elneo-room--format-classic-nodes
+  (elneo-room--compile-format elneo-room--format-classic)
+  "Compiled nodes for `elneo-room--format-classic'.")
+
+(defun elneo-room--format-block-body-break (msg block-beg layout)
+  "Break to the body line before MSG's body when its shape needs it.
+The name line starts at BLOCK-BEG; LAYOUT supplies the body indent."
+  (let ((reply-to (plist-get msg :reply-to))
+        (msgtype (plist-get msg :msgtype)))
+    (when (and (not (bolp))
+               (or reply-to
+                   (elneo-room--picture-p msgtype)
+                   (elneo-room--video-preview-p
+                    msgtype (plist-get msg :media))))
+      (put-text-property block-beg (point) 'elneo-room-name-line t)
+      (insert "\n")
+      (insert (elneo-room--layout-indent layout)))))
+
+(defun elneo-room--render-format (nodes msg context)
+  "Render compiled format NODES for MSG at point.
+CONTEXT is a plist carrying :layout and optional :reactions.
+Return the position just after the rendered body, before status
+riders, for the read anchor."
+  (let* ((layout (or (plist-get context :layout)
+                     (elneo-room--layout-classic)))
+         (block-beg (point))
+         (body-anchor nil)
+         (marked nil)
+         (inhibit-read-only t))
+    (dolist (node nodes)
+      (if (eq (plist-get node :type) 'literal)
+          (insert (plist-get node :text))
+        (let ((name (plist-get node :name)))
+          (when (eq name ?b)
+            (elneo-room--format-block-body-break msg block-beg layout))
+          (when (eq name ?c)
+            (unless marked
+              (elneo-room--apply-block-marks msg block-beg (point))
+              (setq marked t)))
+          (elneo-room--format-emit-token node msg context)
+          (when (eq name ?b)
+            (setq body-anchor (point))))))
+    body-anchor))
+
 (defun elneo-room--insert-message (msg &optional layout)
   "Insert message plist MSG at point.
 LAYOUT supplies the body column and content width.  A reply renders
@@ -3039,38 +3077,15 @@ name at the bottom of a tall picture — on its own indented line the
 image sits below the name line instead.  A thumbnailed video
 (`elneo-room--video-preview-p') gets the same treatment, its preview
 being an image; the video tag follows the preview, one line down.
-The body renders through `elneo-room--insert-body', the per-message
-markers through `elneo-room--insert-status-marks'; only the body
-line carries the event id and ts, laid by the caller per the
-property layout in `elneo-room--append-messages'.  Returns the
-position just after the rendered body, for the read anchor."
-  (let* ((layout (or layout (elneo-room--layout-classic)))
-         (line-beg (point))
-         (reply-to (plist-get msg :reply-to))
-         (msgtype (plist-get msg :msgtype))
-         (inhibit-read-only t))
-    (elneo-room--insert-avatar msg)
-    (elneo-room--insert-time msg)
-    (elneo-room--insert-thread-glyph msg)
-    (elneo-room--insert-sender msg)
-    (when (or reply-to
-              (elneo-room--picture-p msgtype)
-              (elneo-room--video-preview-p msgtype (plist-get msg :media)))
-      ;; Replies, pictures and thumbnailed videos render their content
-      ;; on a second line,
-      ;; indented to the body column (see the docstring).  The first
-      ;; line carries `elneo-room-name-line`.
-      (when reply-to
-        ;; The quote continues on this line, right after the name; the
-        ;; reply body goes under it, indented to the body column.
-        (elneo-room--insert-quote reply-to layout))
-      (put-text-property line-beg (point) 'elneo-room-name-line t)
-      (insert "\n")
-      (insert (elneo-room--layout-indent layout)))
-    (let ((body-end (progn (elneo-room--insert-body msg layout) (point))))
-      (elneo-room--insert-status-marks msg line-beg)
-      (insert "\n")
-      body-end)))
+The body and surrounding elements render through the classic format
+template via `elneo-room--render-format'; only the body line carries
+the event id and ts, laid by the caller per the property layout in
+`elneo-room--append-messages'.  Returns the position just after the
+rendered body, for the read anchor."
+  (let ((layout (or layout (elneo-room--layout-classic))))
+    (elneo-room--render-format
+     elneo-room--format-classic-nodes msg
+     (list :layout layout))))
 
 (defun elneo-room--dim-faces (beg end)
   "Add `elneo-room-read' to every face between BEG and END.
@@ -3122,48 +3137,45 @@ inhibit binding."
         (setq pos next)))))
 
 (defun elneo-room--stamp-message-block
-    (event-id ts msg reactions block-beg body-anchor &optional layout)
+    (event-id ts msg block-beg body-anchor &optional layout)
   "Stamp the just-inserted message block with its layout properties.
-Point must sit exactly where `elneo-room--insert-message' left it
-— after the block's trailing newline — so the stamps and the poll
-and reaction lines land on the body line and under it.  EVENT-ID
-and TS key the block for the property walkers; MSG contributes
-:thread-root and :poll; REACTIONS is the resolved reaction value
-to lay out, or nil (the line is then skipped — append reads it
-from the wire entry, replace from the seen hash).  BLOCK-BEG is
-the start of the re-inserted block, for the wrap-prefix;
-BODY-ANCHOR is the position just after the rendered body, marked
-for read tracking.  LAYOUT supplies the wrap-prefix indent.
-The property layout itself is the contract documented in
-`elneo-room--append-messages'; this hoist is what
-keeps the append and replace sites in lock-step."
-  (let ((layout (or layout (elneo-room--layout-classic))))
+Point must sit at the end of the rendered block, after any poll and
+reaction rows.  EVENT-ID and TS key the block for the property
+walkers; MSG contributes :thread-root.  BLOCK-BEG is the start of
+the re-inserted block, for the wrap-prefix; BODY-ANCHOR is the
+position just after the rendered body, marked for read tracking and
+used to find the message's line.  LAYOUT supplies the wrap-prefix
+indent.  The property layout itself is the contract documented in
+`elneo-room--append-messages'; this hoist is what keeps the append
+and replace sites in lock-step."
+  (let* ((layout (or layout (elneo-room--layout-classic)))
+         (line-beg (if body-anchor
+                       (save-excursion
+                         (goto-char body-anchor)
+                         (line-beginning-position))
+                     (line-beginning-position 0)))
+         (line-end (if body-anchor
+                       (save-excursion
+                         (goto-char body-anchor)
+                         (line-end-position))
+                     (line-end-position 0))))
     ;; The buffer's text-property layout — the authoritative comment
-    ;; lives in `elneo-room--append-messages'.  A block's last line
-    ;; (for a reply, the indented body line) carries the event id over
-    ;; the line and the ts over the line plus its trailing newline.
-    (put-text-property (line-beginning-position 0) (line-end-position 0)
+    ;; lives in `elneo-room--append-messages'.  A block's last message
+    ;; line (for a reply, the indented body line) carries the event id
+    ;; over the line and the ts over the line plus its trailing
+    ;; newline.
+    (put-text-property line-beg line-end
                        'elneo-room-event-id event-id)
     ;; A thread reply's membership rides the same span —
     ;; `elneo-room-open-thread' reads it straight off the property
     ;; when the seen table has no entry (a loaded older page, say).
     (when (plist-get msg :thread-root)
-      (put-text-property (line-beginning-position 0)
-                         (line-end-position 0)
+      (put-text-property line-beg line-end
                          'elneo-room-thread-root
                          (plist-get msg :thread-root)))
-    (put-text-property (line-beginning-position 0)
-                       (min (point-max) (1+ (line-end-position 0)))
+    (put-text-property line-beg
+                       (min (point-max) (1+ line-end))
                        'elneo-room-ts ts)
-    ;; The reaction line goes below the message line and must be
-    ;; inserted only after the props above are laid: an insert before
-    ;; would shift point and the line would carry (or steal) the
-    ;; whole-line properties.  The poll block sits between the two —
-    ;; under the body, above the reaction line.
-    (when (plist-get msg :poll)
-      (elneo-room--insert-poll-block event-id ts (plist-get msg :poll) layout))
-    (when reactions
-      (elneo-room--insert-reaction-line event-id ts reactions layout))
     ;; Soft-wrapped continuation lines indent to the body column —
     ;; same column as the hard newlines and the reaction line.  Covers
     ;; the whole block from its first line, but not the day separator
@@ -3295,10 +3307,7 @@ The caller positions point first."
             ;; current globals.  Stampers live in the shared helper
             ;; below.
             (elneo-room--stamp-message-block
-             event-id ts msg
-             (and (hash-table-p elneo-room--reactions)
-                  (plist-get msg :reactions))
-             block-beg body-anchor layout)))))))
+             event-id ts msg block-beg body-anchor layout)))))))
 
 (defun elneo-room--mark-history-readonly ()
   "Give all text before the draft area the `read-only' property.
@@ -6206,6 +6215,14 @@ of the block."
               (elneo-room--stamp-msg-block insert-at (point) block-id))
             (elneo-room--stamp-layout insert-at (point) layout)))))))
 
+(defun elneo-room--record-reactions (event-id entries)
+  "Store reaction ENTRIES for EVENT-ID in the hash and seen plist."
+  (puthash event-id entries elneo-room--reactions)
+  (when-let* ((msg (gethash event-id elneo-room--seen)))
+    (puthash event-id
+             (plist-put (copy-sequence msg) :reactions entries)
+             elneo-room--seen)))
+
 (defun elneo-room--on-reactions-update (upd)
   "Reactions-update hook: rewrite the target's reaction line in place.
 The daemon always sends the full refreshed list; an empty list
@@ -6219,7 +6236,7 @@ means the line goes away."
                (buffer-local-value 'elneo-room--backfilled buffer)
                (hash-table-p (buffer-local-value 'elneo-room--reactions buffer)))
       (with-current-buffer buffer
-        (puthash event-id entries elneo-room--reactions)
+        (elneo-room--record-reactions event-id entries)
         (when (elneo-room--msg-block-bounds event-id)
           (elneo-room--replace-reaction-line event-id entries))))
     ;; Pass-over: the reaction's own id advances the read marker
@@ -6421,6 +6438,8 @@ re-keys to a fresh provisional id.  An event not rendered here
     (when bounds
       (let* ((id (or new-id event-id))
              (layout (elneo-room--layout-at (car bounds)))
+             (reactions (and (hash-table-p elneo-room--reactions)
+                             (gethash id elneo-room--reactions)))
              (inhibit-read-only t))
         (save-excursion
           (goto-char (car bounds))
@@ -6442,6 +6461,9 @@ re-keys to a fresh provisional id.  An event not rendered here
                        elneo-room--media-pending))
             (delete-region block-beg block-end)
             (setq msg (plist-put msg :event-id id))
+            (setq msg (plist-put msg :ts ts))
+            ;; The reactions hash is authoritative for row rendering.
+            (setq msg (plist-put msg :reactions reactions))
             (puthash id msg elneo-room--seen)
             (unless (equal id event-id)
               ;; A re-key must not leave the old entry behind: reply,
@@ -6459,10 +6481,7 @@ re-keys to a fresh provisional id.  An event not rendered here
               ;; there is authoritative; the shared block hoist keeps
               ;; the two sites in lock-step.
               (elneo-room--stamp-message-block
-               id ts msg
-               (and (hash-table-p elneo-room--reactions)
-                    (gethash id elneo-room--reactions))
-               block-beg body-anchor layout))
+               id ts msg block-beg body-anchor layout))
             ;; A re-rendered media message re-inserted its placeholder;
             ;; a displayed buffer fetches the thumbnail now instead of
             ;; waiting for the next scroll pass.
