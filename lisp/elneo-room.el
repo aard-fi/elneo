@@ -2773,12 +2773,8 @@ name line and the per-message markers are the callers'."
              (t (elneo-room--layout-indent-newlines
                  (elneo-room--linkify-string body) layout))))))
 
-(defun elneo-room--insert-status-marks (msg line-beg)
-  "Insert message plist MSG's status riders at point.
-The block starts at LINE-BEG.  The per-message marks ride after the
-body in this order: the trust mark, (edited), [pinned], the ⏱/✗
-send lifecycle; then the thread tint and the read-dim/✓✓ pass take
-the block's span.  The trailing newline is the caller's."
+(defun elneo-room--insert-status-riders (msg)
+  "Insert MSG's trust, edited, pinned and send-lifecycle riders at point."
   ;; Trust mark (encrypted rooms only, off by default): rides after
   ;; the body with the other per-message markers — the block span
   ;; and read-dim cover it, and re-renders keep it.
@@ -2801,7 +2797,20 @@ the block's span.  The trailing newline is the caller's."
     (insert (propertize " ⏱" 'face 'elneo-room-pending)))
   (when (plist-get msg :send-failed)
     (insert (propertize " ✗ (R retry · K remove)"
-                        'face 'elneo-room-send-failed)))
+                        'face 'elneo-room-send-failed))))
+
+(defun elneo-room--insert-read-check (msg)
+  "Insert MSG's ✓✓ read-check mark at point when flagged."
+  (when (plist-get msg :read-check)
+    (insert (propertize " ✓✓" 'face 'elneo-room-read))))
+
+(defun elneo-room--insert-status-marks (msg line-beg)
+  "Insert message plist MSG's status riders at point.
+The block starts at LINE-BEG.  The per-message marks ride after the
+body in this order: the trust mark, (edited), [pinned], the ⏱/✗
+send lifecycle; then the thread tint and the read-dim/✓✓ pass take
+the block's span.  The trailing newline is the caller's."
+  (elneo-room--insert-status-riders msg)
   ;; Thread reply tint (MSC3440): the whole block takes the thread
   ;; face under its own styling — and, with `elneo-room-thread-colors'
   ;; on, the thread's own faint hue.  This runs BEFORE the read-dim
@@ -2820,8 +2829,203 @@ the block's span.  The trailing newline is the caller's."
   ;; read face, not dimmed on top of itself.
   (when (plist-get msg :read-by)
     (elneo-room--dim-faces line-beg (point)))
-  (when (plist-get msg :read-check)
-    (insert (propertize " ✓✓" 'face 'elneo-room-read))))
+  (elneo-room--insert-read-check msg))
+
+;;; Message format engine (internal)
+
+(defconst elneo-room--format-tokens
+  '((?a . elneo-room--format-emit-avatar)
+    (?t . elneo-room--format-emit-time)
+    (?n . elneo-room--format-emit-sender)
+    (?h . elneo-room--format-emit-thread-glyph)
+    (?q . elneo-room--format-emit-quote)
+    (?b . elneo-room--format-emit-body)
+    (?s . elneo-room--format-emit-status)
+    (?c . elneo-room--format-emit-check)
+    (?p . elneo-room--format-emit-poll)
+    (?r . elneo-room--format-emit-reactions))
+  "Message format token characters and their emitter functions.")
+
+(define-error 'elneo-room--format-error "Invalid message format")
+
+(defun elneo-room--format-fail (control &rest args)
+  "Signal `elneo-room--format-error' with CONTROL formatted from ARGS."
+  (signal 'elneo-room--format-error
+          (list (apply #'format-message control args))))
+
+(defun elneo-room--compile-format (format)
+  "Compile FORMAT into literal and token nodes.
+A literal node is (:type literal :text STRING); a token node is
+(:type token :name CHAR :raw BOOL).  A leading `-' sets :raw and is
+only valid on `%n'.  Signals `elneo-room--format-error' for a
+non-string, unknown or repeated token, unsupported modifier,
+dangling percent or modifier, or missing body token."
+  (unless (stringp format)
+    (elneo-room--format-fail "Format must be a string"))
+  (let ((i 0)
+        (len (length format))
+        (literal nil)
+        (nodes nil)
+        (seen nil)
+        (has-body nil))
+    (cl-labels ((flush ()
+                  (when literal
+                    (push (list :type 'literal
+                                :text (apply #'string (nreverse literal)))
+                          nodes)
+                    (setq literal nil))))
+      (while (< i len)
+        (let ((ch (aref format i)))
+          (if (not (eq ch ?%))
+              (progn
+                (push ch literal)
+                (setq i (1+ i)))
+            (setq i (1+ i))
+            (when (= i len)
+              (elneo-room--format-fail "Dangling percent at end of format"))
+            (let ((ch (aref format i)))
+              (if (eq ch ?%)
+                  (progn
+                    (push ?% literal)
+                    (setq i (1+ i)))
+                (let ((raw nil))
+                  (when (eq ch ?-)
+                    (setq raw t)
+                    (setq i (1+ i))
+                    (when (= i len)
+                      (elneo-room--format-fail
+                       "Dangling modifier at end of format")))
+                  (let* ((name (aref format i))
+                         (entry (assq name elneo-room--format-tokens))
+                         (token (concat "%" (if raw "-" "") (string name))))
+                    (unless entry
+                      (elneo-room--format-fail
+                       "Unknown format token %s" token))
+                    (when (and raw (not (eq name ?n)))
+                      (elneo-room--format-fail
+                       "Modifier not allowed on token %s" token))
+                    (when (memq name seen)
+                      (elneo-room--format-fail
+                       "Duplicate format token %s" token))
+                    (push name seen)
+                    (when (eq name ?b)
+                      (setq has-body t))
+                    (flush)
+                    (push (list :type 'token :name name :raw raw)
+                          nodes)
+                    (setq i (1+ i)))))))))
+      (flush)
+      (unless has-body
+        (elneo-room--format-fail
+         "Format is missing the required body token"))
+      (nreverse nodes))))
+
+(defun elneo-room--insert-avatar (msg)
+  "Insert MSG's avatar cell when avatars are on."
+  (when elneo-room-avatars
+    (insert (elneo-room--avatar-cell msg))))
+
+(defun elneo-room--insert-time (msg)
+  "Insert MSG's timestamp followed by one space."
+  (insert (propertize (format "%s " (elneo-room--format-ts (plist-get msg :ts)))
+                      'face 'elneo-room-time)))
+
+(defun elneo-room--insert-thread-glyph (msg)
+  "Insert MSG's thread-root glyph and trailing space when enabled."
+  (when (and (plist-get msg :thread-root)
+             (memq elneo-room-thread-marks '(glyph both)))
+    (insert (propertize (concat elneo-room-thread-glyph " ")
+                        'face (elneo-room--thread-face
+                               (plist-get msg :thread-root))
+                        'elneo-room-thread-root (plist-get msg :thread-root)))))
+
+(defun elneo-room--insert-sender (msg &optional raw)
+  "Insert MSG's sender name, or nothing on member lines.
+RAW suppresses padding and truncation for text senders; otherwise the
+name fills `elneo-room-sender-width' plus one trailing space.  Emote
+names keep their leading \"* \" and are never padded."
+  (unless (string= (plist-get msg :msgtype) "m.member")
+    (let* ((sender (elneo-room--sender-name msg))
+           (sface (elneo-room--sender-face (plist-get msg :sender)))
+           (face (if (plist-get msg :is-own)
+                     (list sface 'elneo-room-own-sender)
+                   sface)))
+      (insert (propertize
+               (if (string= (plist-get msg :msgtype) "m.emote")
+                   (if raw
+                       (format "* %s" sender)
+                     (format "* %s " sender))
+                 (if raw
+                     sender
+                   (concat (elneo-room--pad-to-width
+                            (truncate-string-to-width
+                             sender elneo-room-sender-width nil nil "…")
+                            elneo-room-sender-width)
+                           " ")))
+               'face face)))))
+
+(defun elneo-room--format-emit-avatar (_node msg _context)
+  "Emit the avatar token for MSG."
+  (elneo-room--insert-avatar msg))
+
+(defun elneo-room--format-emit-time (_node msg _context)
+  "Emit the timestamp token for MSG."
+  (elneo-room--insert-time msg))
+
+(defun elneo-room--format-emit-sender (node msg _context)
+  "Emit the sender token for MSG, honoring NODE's raw flag."
+  (elneo-room--insert-sender msg (plist-get node :raw)))
+
+(defun elneo-room--format-emit-thread-glyph (_node msg _context)
+  "Emit the thread glyph token for MSG."
+  (elneo-room--insert-thread-glyph msg))
+
+(defun elneo-room--format-emit-quote (_node msg context)
+  "Emit MSG's reply quote using CONTEXT's layout."
+  (when-let* ((reply-to (plist-get msg :reply-to)))
+    (elneo-room--insert-quote reply-to (plist-get context :layout))))
+
+(defun elneo-room--format-emit-body (_node msg context)
+  "Emit MSG's body using CONTEXT's layout."
+  (elneo-room--insert-body msg (plist-get context :layout)))
+
+(defun elneo-room--format-emit-status (_node msg _context)
+  "Emit MSG's status riders."
+  (elneo-room--insert-status-riders msg))
+
+(defun elneo-room--format-emit-check (_node msg _context)
+  "Emit MSG's read checkmark."
+  (elneo-room--insert-read-check msg))
+
+(defun elneo-room--format-emit-poll (_node msg context)
+  "Emit MSG's poll rows using CONTEXT's layout."
+  (when-let* ((poll (plist-get msg :poll)))
+    (elneo-room--insert-poll-block
+     (plist-get msg :event-id) (plist-get msg :ts) poll
+     (plist-get context :layout))))
+
+(defun elneo-room--format-emit-reactions (_node msg context)
+  "Emit MSG's reaction rows using CONTEXT's layout.
+CONTEXT's :reactions overrides MSG's :reactions when the key is
+present, including an explicit nil."
+  (let ((entries (if (plist-member context :reactions)
+                     (plist-get context :reactions)
+                   (plist-get msg :reactions))))
+    (when entries
+      (elneo-room--insert-reaction-line
+       (plist-get msg :event-id) (plist-get msg :ts) entries
+       (plist-get context :layout)))))
+
+(defun elneo-room--format-emit-token (node msg &optional context)
+  "Insert format token NODE for MSG at point.
+CONTEXT is a plist carrying :layout and :reactions for emitters that
+need them."
+  (let ((entry (assq (plist-get node :name)
+                     elneo-room--format-tokens)))
+    (unless entry
+      (elneo-room--format-fail "Unknown format token %%%c"
+                               (plist-get node :name)))
+    (funcall (cdr entry) node msg context)))
 
 (defun elneo-room--insert-message (msg &optional layout)
   "Insert message plist MSG at point.
@@ -2842,42 +3046,13 @@ property layout in `elneo-room--append-messages'.  Returns the
 position just after the rendered body, for the read anchor."
   (let* ((layout (or layout (elneo-room--layout-classic)))
          (line-beg (point))
-         (ts (plist-get msg :ts))
-         (sender (elneo-room--sender-name msg))
-         (own (plist-get msg :is-own))
          (reply-to (plist-get msg :reply-to))
          (msgtype (plist-get msg :msgtype))
-         ;; Protocol-4 member events render as one subdued system
-         ;; line: no sender column, no reply/media machinery.
-         (member-line (string= msgtype "m.member"))
          (inhibit-read-only t))
-    (when elneo-room-avatars
-      (insert (elneo-room--avatar-cell msg)))
-    (insert (propertize (format "%s " (elneo-room--format-ts ts))
-                        'face 'elneo-room-time))
-    ;; Thread reply glyph (MSC3440), between the time and the sender
-    ;; column: marks the line's thread membership without nudging the
-    ;; column grid (the glyph eats its own width inside the gap).
-    (when (and (plist-get msg :thread-root)
-               (memq elneo-room-thread-marks '(glyph both)))
-      (insert (propertize (concat elneo-room-thread-glyph " ")
-                          'face (elneo-room--thread-face
-                                 (plist-get msg :thread-root))
-                          'elneo-room-thread-root (plist-get msg :thread-root))))
-    ;; Own names keep the italic own-sender face but also carry the
-    ;; sender color, same as everyone else's.
-    (unless member-line
-      (let* ((sface (elneo-room--sender-face (plist-get msg :sender)))
-             (face (if own (list sface 'elneo-room-own-sender) sface)))
-        (insert (propertize
-                 (if (string= msgtype "m.emote")
-                     (format "* %s " sender)
-                   (concat (elneo-room--pad-to-width
-                            (truncate-string-to-width
-                             sender elneo-room-sender-width nil nil "…")
-                            elneo-room-sender-width)
-                           " "))
-                 'face face))))
+    (elneo-room--insert-avatar msg)
+    (elneo-room--insert-time msg)
+    (elneo-room--insert-thread-glyph msg)
+    (elneo-room--insert-sender msg)
     (when (or reply-to
               (elneo-room--picture-p msgtype)
               (elneo-room--video-preview-p msgtype (plist-get msg :media)))

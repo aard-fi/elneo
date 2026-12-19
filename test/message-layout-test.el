@@ -1499,6 +1499,154 @@ Returns the body anchor."
           (mx-check-exact-stamp "b4a remove neighbor" "$after"))
       (kill-buffer buf)))
 
+  ;; ---- F1: format compiler and token primitives ----
+
+  (defun mx-format-shape (nodes)
+    "Compact shape of compiled format NODES."
+    (mapcar (lambda (node)
+              (if (eq (plist-get node :type) 'literal)
+                  (plist-get node :text)
+                (list (plist-get node :name) (plist-get node :raw))))
+            nodes))
+
+  (defun mx-format-error (format)
+    "Error message from compiling FORMAT, or nil when it compiles."
+    (condition-case err
+        (progn (elneo-room--compile-format format) nil)
+      (elneo-room--format-error (cadr err))))
+
+  (mx-check "f1 format: literal newlines pass through to the body token"
+            (mx-format-shape
+             (elneo-room--compile-format "hello\nworld %b"))
+            '("hello\nworld " (?b nil)))
+  (mx-check "f1 format: every token parses in order"
+            (mx-format-shape
+             (elneo-room--compile-format "%a%t %h%n\n%q%b%s%c%p%r"))
+            '((?a nil) (?t nil) " " (?h nil) (?n nil) "\n"
+              (?q nil) (?b nil) (?s nil) (?c nil) (?p nil) (?r nil)))
+  (mx-check "f1 format: %% collapses to a literal percent"
+            (mx-format-shape
+             (elneo-room--compile-format "100%% %b %%"))
+            '("100% " (?b nil) " %"))
+  (mx-check "f1 format: raw modifier marks the sender token"
+            (mx-format-shape
+             (elneo-room--compile-format "%-n:%b"))
+            '((?n t) ":" (?b nil)))
+  (mx-check "f1 format: unmodified sender token stays padded"
+            (mx-format-shape
+             (elneo-room--compile-format "%n:%b"))
+            '((?n nil) ":" (?b nil)))
+
+  (mx-check "f1 format: unknown token is invalid"
+            (mx-format-error "%x%b")
+            "Unknown format token %x")
+  (mx-check "f1 format: dangling percent is invalid"
+            (mx-format-error "hello %")
+            "Dangling percent at end of format")
+  (mx-check "f1 format: dangling modifier is invalid"
+            (mx-format-error "%b%-")
+            "Dangling modifier at end of format")
+  (mx-check "f1 format: modifier on a non-sender token is invalid"
+            (mx-format-error "%-b")
+            "Modifier not allowed on token %-b")
+  (mx-check "f1 format: repeated token is invalid"
+            (mx-format-error "%a%a%b")
+            "Duplicate format token %a")
+  (mx-check "f1 format: repeated body token is invalid"
+            (mx-format-error "%b%b")
+            "Duplicate format token %b")
+  (mx-check "f1 format: missing body token is invalid"
+            (mx-format-error "no body here")
+            "Format is missing the required body token")
+  (mx-check "f1 format: non-string format is invalid"
+            (mx-format-error nil)
+            "Format must be a string")
+
+  (let ((buf (mx-room))
+        (layout (elneo-room--make-layout 0 80))
+        (body-layout (elneo-room--make-layout 4 80)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (puthash "$parent"
+                   (mx-msg "$parent" "parent"
+                           :sender "@bob:hs" :sender-name "Bob")
+                   elneo-room--seen)
+          (cl-flet ((emit (name msg context)
+                        (erase-buffer)
+                        (goto-char (point-min))
+                        (elneo-room--format-emit-token
+                         (list :type 'token :name name :raw nil)
+                         msg context)
+                        (buffer-substring-no-properties
+                         (point-min) (point-max))))
+            (let ((msg (mx-msg "$f1" "body" :edited t :read-check t))
+                  (context (list :layout layout)))
+              (elneo-room--format-emit-token
+               (list :type 'token :name ?t :raw nil) msg context)
+              (elneo-room--format-emit-token
+               (list :type 'token :name ?n :raw nil) msg context)
+              (elneo-room--format-emit-token
+               (list :type 'token :name ?n :raw t) msg context)
+              (elneo-room--format-emit-token
+               (list :type 'token :name ?s :raw nil) msg context)
+              (elneo-room--format-emit-token
+               (list :type 'token :name ?c :raw nil) msg context)
+              (mx-check "f1 emitter: time, padded/raw sender, status, check"
+                        (buffer-substring-no-properties
+                         (point-min) (point-max))
+                        "16:00 Ann        Ann (edited) ✓✓")
+              (mx-check "f1 emitter: avatar empty with avatars off"
+                        (emit ?a msg context) "")
+              (setq-local elneo-room-avatars t)
+              (mx-check "f1 emitter: avatar cell with avatars on"
+                        (emit ?a msg context) "A  ")
+              (setq-local elneo-room-avatars nil)
+              (mx-check "f1 emitter: thread glyph"
+                        (emit ?h (mx-msg "$th" "body"
+                                         :thread-root "$root")
+                              context)
+                        (concat elneo-room-thread-glyph " "))
+              (mx-check "f1 emitter: quote fragment"
+                        (emit ?q (mx-msg "$reply" "reply"
+                                         :reply-to "$parent")
+                              context)
+                        "↳ Bob: parent")
+              (mx-check "f1 emitter: body uses the context layout"
+                        (emit ?b (mx-msg "$body" "one\ntwo")
+                              (list :layout body-layout))
+                        "one\n    two")
+              (mx-check "f1 emitter: poll rows"
+                        (emit ?p (mx-msg "$poll" "Lunch?"
+                                         :msgtype "m.poll.start"
+                                         :poll (mx-poll
+                                                (list "o1" "Pizza" 1 t
+                                                      '("@me:hs"))
+                                                '("o2" "Sushi" 0 nil nil)))
+                              context)
+                        "☑ Pizza (1)\n☐ Sushi\n")
+              (mx-check "f1 emitter: reaction rows fall back to msg"
+                        (emit ?r (mx-msg "$react" "react"
+                                         :reactions
+                                         '((:key "👍" :count 1)))
+                              context)
+                        "‹ 👍\n")
+              (mx-check "f1 emitter: context reactions override msg"
+                        (emit ?r (mx-msg "$react2" "react"
+                                         :reactions
+                                         '((:key "👎" :count 1)))
+                              (list :layout layout
+                                    :reactions '((:key "👍" :count 1))))
+                        "‹ 👍\n")
+              (mx-check "f1 emitter: nil context reactions suppress rows"
+                        (emit ?r (mx-msg "$react3" "react"
+                                         :reactions
+                                         '((:key "👎" :count 1)))
+                              (list :layout layout :reactions nil))
+                        ""))))
+      (kill-buffer buf)))
+
   ;; ---- thread root through the public open path ----
 
   (let* ((page `((@ok . t)
