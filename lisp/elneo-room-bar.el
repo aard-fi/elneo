@@ -604,7 +604,7 @@ they can span many commands, and deleting the bar window in the
 middle of one breaks the operation and can leave it retrying a dead
 window."
   (or (not (symbolp this-command))
-      (memq this-command '(ignore touch-screen-scroll
+      (memq this-command '(ignore mwheel-scroll touch-screen-scroll
                                   elneo-room--touch-scroll))
       (string-prefix-p "mouse-drag-" (symbol-name this-command))
       (get this-command 'scroll-command)
