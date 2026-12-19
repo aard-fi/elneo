@@ -387,15 +387,16 @@ when the read covers it."
 
 (defun elneo-alert--on-new-message (msg)
   "elneo-new-message-hook consumer: filter MSG, notify via `alert'.
-A re-sent event id (sync-gap replay) is dropped before filtering,
-so it cannot alert — or flash — twice.  Member system lines (\"X
+An event is recorded as seen only once it passes the filters, so a
+message suppressed while you were watching the room can still alert
+when a sync-gap replay brings it back.  Member system lines (\"X
 joined the room\", protocol 4) are not messages and never alert."
   (when (and elneo-alert-enable
-             (not (equal (plist-get msg :msgtype) "m.member"))
-             (elneo-alert--event-fresh-p (plist-get msg :event-id)))
+             (not (equal (plist-get msg :msgtype) "m.member")))
     (let ((room (elneo-room-get (plist-get msg :profile)
                                 (plist-get msg :room-id))))
-      (when (elneo-alert--should-alert-p msg room)
+      (when (and (elneo-alert--should-alert-p msg room)
+                 (elneo-alert--event-fresh-p (plist-get msg :event-id)))
         (elneo-alert-notify msg room)))))
 
 (add-hook 'elneo-new-message-hook #'elneo-alert--on-new-message)
