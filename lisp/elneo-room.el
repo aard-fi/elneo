@@ -2822,6 +2822,7 @@ trading it for the tint; the caller adds ✓✓ after this span."
   '((?a . elneo-room--format-emit-avatar)
     (?t . elneo-room--format-emit-time)
     (?n . elneo-room--format-emit-sender)
+    (?N . elneo-room--format-emit-sender)
     (?h . elneo-room--format-emit-thread-glyph)
     (?q . elneo-room--format-emit-quote)
     (?b . elneo-room--format-emit-body)
@@ -2842,7 +2843,8 @@ trading it for the tint; the caller adds ✓✓ after this span."
   "Compile FORMAT into literal and token nodes.
 A literal node is (:type literal :text STRING); a token node is
 (:type token :name CHAR :raw BOOL).  A leading `-' sets :raw and is
-only valid on `%n'.  Signals `elneo-room--format-error' for a
+only valid on `%n' (raw sender name) and `%t' (timestamp without its
+trailing space).  Signals `elneo-room--format-error' for a
 non-string, unknown or repeated token, unsupported modifier,
 dangling percent or modifier, or missing body token."
   (unless (stringp format)
@@ -2881,18 +2883,19 @@ dangling percent or modifier, or missing body token."
                       (elneo-room--format-fail
                        "Dangling modifier at end of format")))
                   (let* ((name (aref format i))
+                         (key (if (eq name ?N) ?n name))
                          (entry (assq name elneo-room--format-tokens))
                          (token (concat "%" (if raw "-" "") (string name))))
                     (unless entry
                       (elneo-room--format-fail
                        "Unknown format token %s" token))
-                    (when (and raw (not (eq name ?n)))
+                    (when (and raw (not (memq name '(?n ?t))))
                       (elneo-room--format-fail
                        "Modifier not allowed on token %s" token))
-                    (when (memq name seen)
+                    (when (memq key seen)
                       (elneo-room--format-fail
                        "Duplicate format token %s" token))
-                    (push name seen)
+                    (push key seen)
                     (when (eq name ?b)
                       (setq has-body t))
                     (flush)
@@ -2910,9 +2913,10 @@ dangling percent or modifier, or missing body token."
   (when elneo-room-avatars
     (insert (elneo-room--avatar-cell msg))))
 
-(defun elneo-room--insert-time (msg)
-  "Insert MSG's timestamp followed by one space."
-  (insert (propertize (format "%s " (elneo-room--format-ts (plist-get msg :ts)))
+(defun elneo-room--insert-time (msg &optional raw)
+  "Insert MSG's timestamp, plus one space unless RAW."
+  (insert (propertize (let ((ts (elneo-room--format-ts (plist-get msg :ts))))
+                        (if raw ts (format "%s " ts)))
                       'face 'elneo-room-time)))
 
 (defun elneo-room--insert-thread-glyph (msg)
@@ -2924,11 +2928,12 @@ dangling percent or modifier, or missing body token."
                                (plist-get msg :thread-root))
                         'elneo-room-thread-root (plist-get msg :thread-root)))))
 
-(defun elneo-room--insert-sender (msg &optional raw)
+(defun elneo-room--insert-sender (msg &optional raw compact)
   "Insert MSG's sender name, or nothing on member lines.
-RAW suppresses padding and truncation for text senders; otherwise the
-name fills `elneo-room-sender-width' plus one trailing space.  Emote
-names keep their leading \"* \" and are never padded."
+RAW suppresses padding and truncation for text senders.  COMPACT
+truncates to `elneo-room-sender-width' without padding.  Otherwise
+the name fills that width.  Text senders get one trailing space;
+emote names keep their leading \"* \" and are never padded."
   (unless (string= (plist-get msg :msgtype) "m.member")
     (let* ((sender (elneo-room--sender-name msg))
            (sface (elneo-room--sender-face (plist-get msg :sender)))
@@ -2940,26 +2945,32 @@ names keep their leading \"* \" and are never padded."
                    (if raw
                        (format "* %s" sender)
                      (format "* %s " sender))
-                 (if raw
-                     sender
+                 (cond
+                  (raw sender)
+                  (compact
+                   (concat (truncate-string-to-width
+                            sender elneo-room-sender-width nil nil "…")
+                           " "))
+                  (t
                    (concat (elneo-room--pad-to-width
                             (truncate-string-to-width
                              sender elneo-room-sender-width nil nil "…")
                             elneo-room-sender-width)
-                           " ")))
+                           " "))))
                'face face)))))
 
 (defun elneo-room--format-emit-avatar (_node msg _context)
   "Emit the avatar token for MSG."
   (elneo-room--insert-avatar msg))
 
-(defun elneo-room--format-emit-time (_node msg _context)
-  "Emit the timestamp token for MSG."
-  (elneo-room--insert-time msg))
+(defun elneo-room--format-emit-time (node msg _context)
+  "Emit the timestamp token for MSG, honoring NODE's raw flag."
+  (elneo-room--insert-time msg (plist-get node :raw)))
 
 (defun elneo-room--format-emit-sender (node msg _context)
-  "Emit the sender token for MSG, honoring NODE's raw flag."
-  (elneo-room--insert-sender msg (plist-get node :raw)))
+  "Emit the sender token for MSG, honoring NODE's raw/compact form."
+  (elneo-room--insert-sender msg (plist-get node :raw)
+                             (eq (plist-get node :name) ?N)))
 
 (defun elneo-room--format-emit-thread-glyph (_node msg _context)
   "Emit the thread glyph token for MSG."
@@ -3016,6 +3027,127 @@ need them."
 (defconst elneo-room--format-classic-nodes
   (elneo-room--compile-format elneo-room--format-classic)
   "Compiled nodes for `elneo-room--format-classic'.")
+
+;;; Message layout styles
+
+(defcustom elneo-room-message-styles
+  `((classic . (:format ,elneo-room--format-classic))
+    (compact . (:format "%a%t%h%N%q%b%s%c\n%p%r"))
+    (irc . (:format "[%-t] %h%N%q%b%s%c\n%p%r"))
+    (stacked . (:format "%a%t%h%-n\n%q%b%s%c%p%r"))
+    (clbuttic . (:format "%a%t%h%-n %q%b%s%c\n%p%r")))
+  "Alist of predefined room message layout styles.
+Each entry maps a style symbol to a spec plist with a `:format'
+string.  Format tokens:
+  %a  avatar cell             %t  HH:MM timestamp
+  %n  padded sender name      %-n raw sender name
+  %N  truncated, unpadded sender name
+  %h  thread-root glyph       %q  reply quote
+  %b  body (required once)    %s  status riders
+  %c  read checkmarks         %p  poll rows
+  %r  reaction rows
+A leading `-' drops sender padding/truncation on `%n' and the
+trailing space on `%t'.  Literal text, newlines and %% pass through.
+Unknown, repeated or missing tokens make a format invalid.
+
+`classic' is the single-line desktop layout; `compact' keeps it
+without sender padding; `irc' puts bracketed time and an unpadded
+sender before the body; `stacked' puts the header above a full-width
+body; `clbuttic' is `classic' with a raw sender.  To add a named
+style:
+  (setq elneo-room-message-styles
+        (cons \\='(tiny . (:format \"%-n: %b\"))
+              elneo-room-message-styles))"
+  :group 'elneo-room
+  :type '(alist :key-type symbol
+                :value-type (plist :key-type symbol
+                                   :value-type sexp)))
+
+(defcustom elneo-room-message-style 'auto
+  "Room message layout style.
+`auto' resolves to the desktop default (`classic') for now.  A
+symbol names an entry in `elneo-room-message-styles'; a plist is a
+custom style spec of the same shape as an entry, e.g.
+  (setq elneo-room-message-style \\='(:format \"%-n\n%q%b%s%c%p%r\"))
+An unknown symbol, malformed spec or invalid format warns once and
+falls back to `classic'."
+  :group 'elneo-room
+  :type '(choice (const :tag "Automatic" auto)
+                 (symbol :tag "Predefined style")
+                 (plist :tag "Custom style" :key-type symbol
+                        :value-type sexp)))
+
+(defvar elneo-room--format-cache
+  (let ((cache (make-hash-table :test 'equal)))
+    (puthash elneo-room--format-classic
+             (cons elneo-room--format-classic-nodes nil)
+             cache)
+    cache)
+  "Compiled format results by format string: (NODES . ERROR).")
+
+(defvar elneo-room--style-warned (make-hash-table :test 'equal)
+  "Invalid message styles already warned about.")
+
+(defun elneo-room--message-style-spec (style)
+  "Style spec plist for STYLE, or nil when STYLE is invalid.
+A symbol names an entry in `elneo-room-message-styles'; `auto'
+resolves to `classic' for now.  A custom style is a spec plist."
+  (cond
+   ((eq style 'auto)
+    (or (cdr (assq 'classic elneo-room-message-styles))
+        (list :format elneo-room--format-classic)))
+   ((symbolp style)
+    (cdr (assq style elneo-room-message-styles)))
+   ((and (consp style) (proper-list-p style))
+    style)
+   (t nil)))
+
+(defun elneo-room--cached-format (format)
+  "Return (NODES . ERROR) for FORMAT, compiling it at most once.
+NODES is non-nil when FORMAT is valid; ERROR is a message otherwise."
+  (let ((cached (gethash format elneo-room--format-cache 'missing)))
+    (if (not (eq cached 'missing))
+        cached
+      (condition-case err
+          (let ((nodes (elneo-room--compile-format format)))
+            (puthash format (cons nodes nil) elneo-room--format-cache)
+            (cons nodes nil))
+        (elneo-room--format-error
+         (let ((error (error-message-string err)))
+           (puthash format (cons nil error) elneo-room--format-cache)
+           (cons nil error)))))))
+
+(defun elneo-room--warn-invalid-style (style spec reason)
+  "Warn once that STYLE/SPEC is invalid and classic is used instead."
+  (let ((key (list style spec)))
+    (unless (gethash key elneo-room--style-warned)
+      (puthash key t elneo-room--style-warned)
+      (display-warning
+       'elneo-room
+       (format "Invalid message style %S: %s; falling back to classic"
+               (or spec style) reason)
+       :warning))))
+
+(defun elneo-room--message-format-nodes ()
+  "Compiled nodes for `elneo-room-message-style', or classic on error.
+An invalid style warns once and falls back to `classic'."
+  (let* ((style elneo-room-message-style)
+         (spec (elneo-room--message-style-spec style))
+         (format (and spec (plist-get spec :format))))
+    (cond
+     ((not (stringp format))
+      (elneo-room--warn-invalid-style
+       style spec
+       (if spec "style spec needs a string :format"
+         "style is not a known symbol or spec plist"))
+      elneo-room--format-classic-nodes)
+     (t
+      (let* ((result (elneo-room--cached-format format))
+             (nodes (car result)))
+        (if nodes
+            nodes
+          (elneo-room--warn-invalid-style style spec (cdr result))
+          elneo-room--format-classic-nodes))))))
 
 (defun elneo-room--format-line-content-p ()
   "Non-nil when point has non-whitespace content before it on its line."
@@ -3147,12 +3279,13 @@ format gives a reply two lines (prefix and quote, then the indented
 body), and puts picture/thumbnail previews below the name line: an
 inline thumbnail makes its line box as tall as the image, and Emacs
 draws line text on the baseline, stranding the name at the bottom.
-The body and surrounding elements render through the format engine;
-only the body line carries the event id and ts, laid by the caller
-per the property layout in `elneo-room--append-messages'.  Returns
-the position just after the rendered body, for the read anchor."
+The body and surrounding elements render through the active style
+(`elneo-room-message-style`) via the format engine; only the body
+line carries the event id and ts, laid by the caller per the property
+layout in `elneo-room--append-messages'.  Returns the position just
+after the rendered body, for the read anchor."
   (elneo-room--render-format
-   elneo-room--format-classic-nodes msg
+   (elneo-room--message-format-nodes) msg
    (list :layout layout)))
 
 (defun elneo-room--dim-faces (beg end)

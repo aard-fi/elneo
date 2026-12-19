@@ -67,10 +67,13 @@
             (buffer-substring-no-properties (point-min) (point-max)))
         (kill-buffer buf))))
 
-  (defun mx-room-with (msgs)
-    "A room buffer containing MSGS and the draft area."
+  (defun mx-room-with (msgs &optional style)
+    "A room buffer containing MSGS and the draft area.
+Render under STYLE when non-nil."
     (let ((buf (mx-room)))
       (with-current-buffer buf
+        (when style
+          (setq-local elneo-room-message-style style))
         (elneo-room--append-messages msgs)
         (elneo-room--reset-input-area ""))
       buf))
@@ -1555,6 +1558,20 @@ Returns the body anchor."
             (mx-format-shape
              (elneo-room--compile-format "%n:%b"))
             '((?n nil) ":" (?b nil)))
+  (mx-check "f1 format: compact sender token parses"
+            (mx-format-shape
+             (elneo-room--compile-format "%N:%b"))
+            '((?N nil) ":" (?b nil)))
+  (mx-check "f1 format: raw timestamp modifier parses"
+            (mx-format-shape
+             (elneo-room--compile-format "[%-t] %b"))
+            '("[" (?t t) "] " (?b nil)))
+  (mx-check "f1 format: padded and compact sender tokens collide"
+            (mx-format-error "%n%N")
+            "Duplicate format token %N")
+  (mx-check "f1 format: modifier not allowed on compact sender"
+            (mx-format-error "%-N")
+            "Modifier not allowed on token %-N")
 
   (mx-check "f1 format: unknown token is invalid"
             (mx-format-error "%x%b")
@@ -1592,11 +1609,11 @@ Returns the body anchor."
                    (mx-msg "$parent" "parent"
                            :sender "@bob:hs" :sender-name "Bob")
                    elneo-room--seen)
-          (cl-flet ((emit (name msg context)
+          (cl-flet ((emit (name msg context &optional raw)
                         (erase-buffer)
                         (goto-char (point-min))
                         (elneo-room--format-emit-token
-                         (list :type 'token :name name :raw nil)
+                         (list :type 'token :name name :raw raw)
                          msg context)
                         (buffer-substring-no-properties
                          (point-min) (point-max))))
@@ -1616,6 +1633,9 @@ Returns the body anchor."
                         (buffer-substring-no-properties
                          (point-min) (point-max))
                         "16:00 Ann        Ann (edited) ✓✓")
+              (mx-check "f1 emitter: raw timestamp drops its trailing space"
+                        (emit ?t msg context t)
+                        "16:00")
               (mx-check "f1 emitter: avatar empty with avatars off"
                         (emit ?a msg context) "")
               (setq-local elneo-room-avatars t)
@@ -1636,6 +1656,17 @@ Returns the body anchor."
                         (emit ?b (mx-msg "$body" "one\ntwo")
                               (list :layout body-layout))
                         "one\n    two")
+              (mx-check "f1 emitter: compact sender truncates without padding"
+                        (emit ?N (mx-msg "$compact" "body"
+                                         :sender "@long:hs"
+                                         :sender-name "Bartholomew")
+                              context)
+                        "Bartholom… ")
+              (mx-check "f1 emitter: compact sender omits member names"
+                        (emit ?N (mx-msg "$member" "joined the room"
+                                         :msgtype "m.member")
+                              context)
+                        "")
               (mx-check "f1 emitter: poll rows"
                         (emit ?p (mx-msg "$poll" "Lunch?"
                                          :msgtype "m.poll.start"
@@ -2153,6 +2184,392 @@ Returns the body anchor."
                           "                    ")))
       (kill-buffer buf)))
 
+  ;; ---- F3: public styles ----
+
+  (mx-check "f3 default: message style is auto"
+            elneo-room-message-style 'auto)
+  (mx-check "f3 styles: classic, compact, irc, stacked and clbuttic are predefined"
+            (mapcar #'car elneo-room-message-styles)
+            '(classic compact irc stacked clbuttic))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'clbuttic)
+          (elneo-room--append-messages (list (mx-msg "$p" "hello")))
+          (mx-check "f3 clbuttic: classic with an unpadded sender"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann hello\n")
+          (mx-check "f3 clbuttic: layout follows the raw sender column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 10 80)
+                          "          ")))
+      (kill-buffer buf)))
+
+  ;; Compact keeps the classic line shape without padding and truncates
+  ;; long names to the sender width.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'compact)
+          (elneo-room--append-messages
+           (list (mx-msg "$short" "hello")
+                 (mx-msg "$long" "long hello"
+                         :sender "@bartholomew:hs"
+                         :sender-name "Bartholomew")
+                 (mx-msg "$member" "joined the room"
+                         :msgtype "m.member")))
+          (mx-check "f3 compact: short names stay tight, long names truncate"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    (concat "16:00 Ann hello\n"
+                            "16:00 Bartholom… long hello\n"
+                            "16:00 joined the room\n"))
+          (let ((bounds (elneo-room--msg-block-bounds "$long")))
+            (mx-check "f3 compact: layout follows the truncated sender"
+                      (list (get-text-property
+                             (car bounds) 'elneo-room-layout)
+                            (get-text-property
+                             (car bounds) 'wrap-prefix))
+                      (list (elneo-room--make-layout 17 80)
+                            "                 "))))
+      (kill-buffer buf)))
+
+  ;; The IRC style puts bracketed time and the compact sender inline.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'irc)
+          (elneo-room--append-messages
+           (list (mx-msg "$short" "hello")
+                 (mx-msg "$member" "joined the room"
+                         :msgtype "m.member")))
+          (mx-check "f3 irc: bracketed time and tight sender"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    (concat "[16:00] Ann hello\n"
+                            "[16:00] joined the room\n"))
+          (mx-check "f3 irc: layout follows the body column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 12 80)
+                          "            ")))
+      (kill-buffer buf)))
+
+  ;; auto still renders classic on desktop.
+  (let ((default (mx-render (list (mx-msg "$p" "hello"))))
+        (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-message-style 'classic)
+          (elneo-room--append-messages (list (mx-msg "$p" "hello")))
+          (mx-check "f3 auto: desktop default matches classic"
+                    default
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))))
+      (kill-buffer buf)))
+
+  ;; Explicit stacked style renders header, quote and body stacked.
+  (let* ((parent (mx-msg "$parent" "the parent"
+                         :sender "@bob:hs" :sender-name "Bob"))
+         (reply (mx-msg "$reply" "the reply" :reply-to "$parent"))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'stacked)
+          (puthash "$parent" parent elneo-room--seen)
+          (elneo-room--append-messages (list reply))
+          (mx-check "f3 stacked: renders header above quote and body"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "16:00 Ann\n↳ Bob: the parent\nthe reply\n")
+          (mx-check "f3 stacked: block layout is full width"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 0 80) "")))
+      (kill-buffer buf)))
+
+  ;; A custom style plist changes placement.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style '(:format "%-n > %b"))
+          (elneo-room--append-messages (list (mx-msg "$p" "hello")))
+          (mx-check "f3 custom style: custom format moves the body"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "Ann > hello\n")
+          (mx-check "f3 custom style: layout follows the custom body column"
+                    (list (get-text-property (point-min) 'elneo-room-layout)
+                          (get-text-property (point-min) 'wrap-prefix))
+                    (list (elneo-room--make-layout 6 80)
+                          "      ")))
+      (kill-buffer buf)))
+
+  ;; Named styles from the alist resolve the same way as custom specs.
+  (let ((elneo-room-message-styles
+         (cons '(tiny . (:format "%-n:%b"))
+               elneo-room-message-styles))
+        (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'tiny)
+          (elneo-room--append-messages (list (mx-msg "$p" "hello")))
+          (mx-check "f3 named style: style symbol uses its entry"
+                    (buffer-substring-no-properties
+                     (point-min) (point-max))
+                    "Ann:hello\n"))
+      (kill-buffer buf)))
+
+  ;; Invalid specs warn once per style and fall back to classic.
+  (dolist (style (list '(:format "%x %b")
+                       '(:description "no format")
+                       'missing-style))
+    (let ((elneo-room--style-warned (make-hash-table :test 'equal))
+          (warnings nil)
+          (buf (mx-room)))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq-local elneo-room-avatars nil)
+            (setq-local elneo-room-sender-width 10)
+            (setq-local elneo-room-message-style style)
+            (cl-letf (((symbol-function 'display-warning)
+                       (lambda (&rest args) (push args warnings))))
+              (elneo-room--append-messages
+               (list (mx-msg "$a" "one") (mx-msg "$b" "two"))))
+            (mx-check (format "f3 invalid style %S: falls back to classic"
+                              style)
+                      (buffer-substring-no-properties
+                       (point-min) (point-max))
+                      (concat "16:00 Ann        one\n"
+                              "16:00 Ann        two\n"))
+            (mx-check (format "f3 invalid style %S: warns once" style)
+                      (length warnings) 1))
+        (kill-buffer buf))))
+
+  ;; Point commands resolve from every row of a stacked block.
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (parent (mx-msg "$parent" "the parent" :sender "@bob:hs"
+                         :sender-name "Bob"))
+         (reply (mx-msg "$p" "the reply" :reply-to "$parent" :is-own t
+                        :reactions '((:key "👍" :count 1)) :edited t
+                        :read-check t :read-by '("@bob:hs")
+                        :poll poll))
+         (pic (mx-msg "$pic" "pic.png" :msgtype "m.image"
+                      :sender "@cara:hs" :sender-name "Cara"
+                      :media '((source (url . "mxc://h/p"))
+                               (mimetype . "image/png")
+                               (filename . "pic.png"))))
+         (buf (mx-room-with (list parent reply pic) 'stacked)))
+    (unwind-protect
+        (with-current-buffer buf
+          (dolist (case (list
+                         (list "header" "Ann" t "$p" "the reply")
+                         (list "quote" "↳" nil "$p" "the reply")
+                         (list "body" "the reply" t "$p" "the reply")
+                         (list "poll option" "Pizza" t "$p" "the reply")
+                         (list "reaction" "👍" t "$p" "the reply")
+                         (list "status footer" "(edited)" nil "$p" "the reply")
+                         (list "check footer" "✓✓" nil "$p" "the reply")
+                         (list "media" "[image: pic.png]" nil "$pic" "pic.png")))
+            (let ((label (nth 0 case))
+                  (needle (nth 1 case))
+                  (line-start (nth 2 case))
+                  (id (nth 3 case))
+                  (body (nth 4 case)))
+              (mx-check (format "f3 stacked point: resolves from %s" label)
+                        (mx-message-id-at needle line-start) id)
+              (mx-check (format "f3 stacked point: copy from %s" label)
+                        (mx-copy-at needle line-start) (list :ok body))
+              (mx-check (format "f3 stacked point: reply from %s" label)
+                        (mx-reply-at needle line-start) (list :ok id))
+              (mx-check (format "f3 stacked point: react from %s" label)
+                        (mx-reactor-at needle line-start)
+                        (list :ok (list id "👍")))
+              (mx-check (format "f3 stacked point: pin from %s" label)
+                        (mx-pin-at needle line-start) (list :ok id))))
+          (let (target)
+            (cl-letf (((symbol-function 'elneo-room--jump-to-reply)
+                       (lambda (id) (setq target id))))
+              (mx-goto "↳" nil)
+              (call-interactively #'elneo-room--ret))
+            (mx-check "f3 stacked point: RET on quote jumps to parent"
+                      target "$parent"))
+          (let (opened)
+            (cl-letf (((symbol-function 'elneo-room-open-media-at-point)
+                       (lambda () (interactive) (setq opened t))))
+              (mx-goto "[image: pic.png]" nil)
+              (call-interactively #'elneo-room--ret))
+            (mx-check "f3 stacked point: RET on media opens it"
+                      opened t))
+          (let (vote)
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (&rest _) "Pizza (1)"))
+                      ((symbol-function 'elneo-poll-vote)
+                       (lambda (_profile _room id selections &rest _)
+                         (setq vote (list id selections)))))
+              (mx-goto "Pizza" t)
+              (call-interactively #'elneo-room--p))
+            (mx-check "f3 stacked point: poll vote from an option row"
+                      vote '("$p" ("o1")))))
+      (kill-buffer buf)))
+
+  ;; Edit, reaction and poll updates replace the right block under stacked.
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'stacked)
+          (elneo-room--append-messages
+           (list (mx-msg "$before" "before")
+                 (mx-msg "$p" "old body")
+                 (mx-msg "$after" "after")))
+          (elneo-room--on-edited
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :body "new body"
+                 :msgtype "m.text" :media nil))
+          (let ((bounds (elneo-room--msg-block-bounds "$p")))
+            (mx-check "f3 stacked edit: replacement keeps the stacked block"
+                      (list (buffer-substring-no-properties
+                             (car bounds) (cdr bounds))
+                            (get-text-property (car bounds)
+                                               'elneo-room-layout)
+                            (get-text-property (car bounds)
+                                               'wrap-prefix))
+                      (list "16:00 Ann\nnew body (edited)\n"
+                            (elneo-room--make-layout 0 80)
+                            "")))
+          (mx-check-exact-stamp "f3 stacked edit" "$p")
+          (mx-check-exact-stamp "f3 stacked edit neighbor" "$before")
+          (mx-check-exact-stamp "f3 stacked edit neighbor" "$after"))
+      (kill-buffer buf)))
+
+  (let ((buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'stacked)
+          (elneo-room--append-messages
+           (list (mx-msg "$before" "before")
+                 (mx-msg "$p" "react me"
+                         :reactions '((:key "👍" :count 1)))
+                 (mx-msg "$after" "after")))
+          (elneo-room--on-reactions-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :reactions '((:key "❤" :count 2))))
+          (let ((bounds (elneo-room--msg-block-bounds "$p")))
+            (mx-check "f3 stacked reaction: row refreshed in the block"
+                      (list (buffer-substring-no-properties
+                             (car bounds) (cdr bounds))
+                            (mx-text-count "👍"))
+                      (list "16:00 Ann\nreact me\n‹ ❤ ×2\n" 0)))
+          (mx-check-exact-stamp "f3 stacked reaction" "$p")
+          (mx-check-exact-stamp "f3 stacked reaction neighbor" "$before")
+          (mx-check-exact-stamp "f3 stacked reaction neighbor" "$after"))
+      (kill-buffer buf)))
+
+  (let* ((poll (mx-poll (list "o1" "Pizza" 1 t '("@me:hs"))
+                        '("o2" "Sushi" 0 nil nil)))
+         (new-poll (mx-poll
+                    (list "o1" "Pasta" 3 t '("@a:hs" "@b:hs" "@me:hs"))
+                    '("o2" "Sushi" 0 nil nil)))
+         (buf (mx-room)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'stacked)
+          (elneo-room--append-messages
+           (list (mx-msg "$before" "before")
+                 (mx-msg "$p" "Lunch?" :msgtype "m.poll.start"
+                         :poll poll)
+                 (mx-msg "$after" "after")))
+          (elneo-room--on-poll-update
+           (list :profile "mxtest" :room-id "!r:mxtest.org"
+                 :event-id "$p" :poll new-poll))
+          (let ((bounds (elneo-room--msg-block-bounds "$p")))
+            (mx-check "f3 stacked poll: rows refreshed in the block"
+                      (buffer-substring-no-properties
+                       (car bounds) (cdr bounds))
+                      "16:00 Ann\nLunch?\n☑ Pasta (3)\n☐ Sushi\n"))
+          (mx-check-exact-stamp "f3 stacked poll" "$p")
+          (mx-check-exact-stamp "f3 stacked poll neighbor" "$before")
+          (mx-check-exact-stamp "f3 stacked poll neighbor" "$after"))
+      (kill-buffer buf)))
+
+  ;; Media update and callback keep the caption row in the stacked block.
+  (let* ((media '((source (url . "mxc://h/p"))
+                  (mimetype . "image/png")
+                  (filename . "pic.png")))
+         (buf (mx-room))
+         (fetch-cb nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local elneo-room-avatars nil)
+          (setq-local elneo-room-sender-width 10)
+          (setq-local elneo-room-message-style 'stacked)
+          (elneo-room--append-messages
+           (list (mx-msg "$before" "before")
+                 (mx-msg "$pic" "old caption" :msgtype "m.image"
+                         :media media)
+                 (mx-msg "$after" "after")))
+          (cl-letf (((symbol-function 'elneo--image-for-display)
+                     (lambda (path) path))
+                    ((symbol-function 'create-image)
+                     (lambda (&rest _) '(fake-image)))
+                    ((symbol-function 'insert-image)
+                     (lambda (_img string &rest _) (insert string)))
+                    ((symbol-function 'default-font-height) (lambda () 24))
+                    ((symbol-function 'default-font-width) (lambda () 10))
+                    ((symbol-function 'elneo-download-media)
+                     (lambda (_profile _source _format callback &rest _)
+                       (setq fetch-cb callback))))
+            (elneo-room--fetch-media-range (point-min) (point-max))
+            (elneo-room--on-edited
+             (list :profile "mxtest" :room-id "!r:mxtest.org"
+                   :event-id "$pic" :body "new caption"
+                   :msgtype "m.image" :media media))
+            (funcall fetch-cb "mxtest"
+                     '((@ok . t) (path . "/cache/pic.png")))
+            (let ((pos (save-excursion
+                         (goto-char (point-min))
+                         (search-forward "new caption")
+                         (match-beginning 0))))
+              (mx-check "f3 stacked media: caption stays at column 0"
+                        (mx-line-with "new caption")
+                        "new caption (edited)")
+              (mx-check "f3 stacked media: caption keeps the stacked layout"
+                        (list (get-text-property pos 'elneo-room-layout)
+                              (get-text-property pos 'wrap-prefix))
+                        (list (elneo-room--make-layout 0 80) ""))
+              (mx-check "f3 stacked media: caption resolves the message"
+                        (mx-message-id-at "new caption" nil) "$pic")
+              (mx-check "f3 stacked media: copy from the caption"
+                        (mx-copy-at "new caption" nil)
+                        (list :ok "new caption")))
+            (mx-check-exact-stamp "f3 stacked media" "$pic")
+            (mx-check-exact-stamp "f3 stacked media neighbor" "$before")
+            (mx-check-exact-stamp "f3 stacked media neighbor" "$after")))
+      (kill-buffer buf)))
+
   ;; ---- thread root through the public open path ----
 
   (let* ((page `((@ok . t)
@@ -2197,6 +2614,44 @@ Returns the body anchor."
           (mx-check "point: copy resolves from the thread root block"
                     (mx-copy-at "the root" t)
                     (list :ok "the root")))
+      (kill-buffer buf)))
+
+  ;; The pinned thread root follows the selected message style.
+  (let* ((page `((@ok . t)
+                 (room_id . "!r:mxtest.org")
+                 (thread_root . "$sroot")
+                 (root . ((event_id . "$sroot")
+                          (sender . "@ann:hs")
+                          (body . "the root")
+                          (ts . ,mx-ts)
+                          (msgtype . "m.text")))
+                 (messages . [])))
+         (buf (let ((elneo-room-avatars nil)
+                    (elneo-room-sender-width 10)
+                    (elneo-room-message-style 'stacked))
+                (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                           (lambda (_profile _room _root _limit _from cb)
+                             (funcall cb "mxtest" page)))
+                          ((symbol-function 'pop-to-buffer) #'ignore))
+                  (elneo-thread-open "mxtest" "!r:mxtest.org" "$sroot" nil)))))
+    (unwind-protect
+        (with-current-buffer buf
+          (let* ((bounds (elneo-room--msg-block-bounds "$sroot"))
+                 (beg (car bounds))
+                 (end (cdr bounds)))
+            (mx-check "thread: stacked root renders header above body"
+                      (and bounds
+                           (buffer-substring-no-properties beg end))
+                      "16:00 @ann:hs\nthe root\n")
+            (mx-check "thread: stacked root block carries its layout"
+                      (and bounds
+                           (list (get-text-property beg 'elneo-room-layout)
+                                 (get-text-property beg 'wrap-prefix)))
+                      (list (elneo-room--make-layout 0 80) ""))
+            (mx-check-exact-stamp "thread root stacked" "$sroot")
+            (mx-check "point: stacked thread root resolves from its header"
+                      (mx-copy-at "16:00 @ann:hs")
+                      (list :ok "the root"))))
       (kill-buffer buf)))
 
   (message "message-layout-test: %d passed, %d failed" pass fail)
