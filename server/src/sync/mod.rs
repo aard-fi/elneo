@@ -1533,9 +1533,12 @@ async fn emit_unread_changes(
 /// they must be visible to accept or decline, but carry no timeline).
 async fn seed_rooms(daemon: &SharedDaemon, client: &Client) {
     let rooms = client.joined_rooms();
-    // The last-event fetches are independent per room: batch them instead
-    // of paying a serial round-trip each.
-    join_all(rooms.iter().map(|room| seed_room(daemon, room))).await;
+    // Fetch history for a few rooms at a time: firing every room's
+    // /messages at once draws homeserver rate limits, and the failures
+    // left rooms without a timestamp and unordered in the bar.
+    futures::stream::iter(rooms.iter())
+        .for_each_concurrent(8, |room| seed_room(daemon, room))
+        .await;
     let invites = client.invited_rooms();
     // Invites have no timeline this side may fetch — announcing is the
     // whole job (and stores no local, so a later join takes the
@@ -1547,17 +1550,27 @@ async fn seed_rooms(daemon: &SharedDaemon, client: &Client) {
 /// Seed one room's last-activity/preview state and announce it.  Merges
 /// into any existing `RoomLocal` instead of replacing it — the live sync
 /// handlers may have populated reactions/edits/receipts already, and a
-/// plain insert wiped all of that.
+/// plain insert wiped all of that.  A failed fetch changes nothing, but
+/// the initial seed pass does not retry it on its own: a later trigger
+/// (the room showing up in a sync diff, `handle_get_rooms`, or a key
+/// arrival) will try again.  A live event that landed while the fetch
+/// was in flight is never moved backwards.
 pub async fn seed_room(daemon: &SharedDaemon, room: &Room) {
-    let fresh = latest_event_local(room).await;
-    {
+    if let Some(fresh) = latest_event_local(room).await {
         let mut locals = daemon.room_locals.lock().await;
         match locals.entry(room.room_id().to_owned()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let local = entry.get_mut();
-                local.last_activity = fresh.last_activity;
-                local.last_event_preview = fresh.last_event_preview;
-                local.last_event_id = fresh.last_event_id;
+                let newer = match (fresh.last_activity, local.last_activity) {
+                    (Some(f), Some(o)) => f >= o,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if newer {
+                    local.last_activity = fresh.last_activity;
+                    local.last_event_preview = fresh.last_event_preview;
+                    local.last_event_id = fresh.last_event_id;
+                }
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(fresh);
@@ -1703,49 +1716,62 @@ fn chunk_has_undecrypted(chunk: &[TimelineEvent]) -> bool {
     chunk.iter().any(|item| item.kind.is_utd())
 }
 
-/// Fetch the newest message events (a small backward window) to
-/// populate last-activity data for a room.
+/// Pick a room's bar activity state from one history page.
 ///
-/// The window matters: the single newest event in a room is often a
-/// state event or a reaction, not a message — a join or a topic
-/// change on a channel that has not seen a message in years must not
-/// sort it to the top.  The newest *renderable* message in the window
-/// wins (and gives the bar preview the real last message); a window
-/// without any falls back to the *oldest* raw timestamp it saw, since
-/// the last real activity is at least that old — quiet rooms stay low
-/// in the activity sort either way.
-async fn latest_event_local(room: &Room) -> RoomLocal {
+/// Entries arrive newest-first.  Member system lines render in the
+/// timeline but are not message activity: a join or a leave on a
+/// quiet channel must not sort it to the top, so only real messages
+/// count.  A window without any real message falls back to the
+/// *oldest* raw timestamp it saw, since the last real activity is at
+/// least that old — quiet rooms stay low in the activity sort either
+/// way.
+fn activity_local_from_page(entries: &[MessageEntry], oldest_raw_ts: Option<u64>) -> RoomLocal {
+    match entries.iter().find(|e| e.msgtype != "m.member") {
+        Some(entry) => RoomLocal {
+            last_activity: Some(entry.ts),
+            last_event_preview: Some(entry.body.clone()),
+            last_event_id: Some(entry.event_id.clone()),
+            ..Default::default()
+        },
+        None => RoomLocal {
+            last_activity: oldest_raw_ts,
+            last_event_preview: None,
+            last_event_id: None,
+            ..Default::default()
+        },
+    }
+}
+
+/// Fetch the newest message events (a small backward window) to
+/// populate last-activity data for a room.  The window matters: the
+/// single newest event in a room is often a state event or a reaction,
+/// not a message — see `activity_local_from_page` for how member lines
+/// and empty windows are handled.  A failed fetch returns None so the
+/// caller keeps whatever state it already has.
+async fn latest_event_local(room: &Room) -> Option<RoomLocal> {
     let mut options = MessagesOptions::backward();
     options.limit = 20u32.into();
     match room.messages(options).await {
         Ok(messages) => {
             let entries = messages_to_entries(&messages.chunk, room, None).await;
-            match entries.into_iter().next() {
-                Some(entry) => RoomLocal {
-                    last_activity: Some(entry.ts),
-                    last_event_preview: Some(entry.body),
-                    last_event_id: Some(entry.event_id),
-                    ..Default::default()
-                },
-                None => {
-                    // No renderable message in the window: no preview,
-                    // but the activity sort still needs a timestamp.
-                    RoomLocal {
-                        last_activity: messages
-                            .chunk
-                            .last()
-                            .and_then(|ev| ev.timestamp)
-                            .map(ts_u64),
-                        last_event_preview: None,
-                        last_event_id: None,
-                        ..Default::default()
-                    }
-                }
-            }
+            // State events (joins, topic changes) never count as
+            // activity, not even as the fallback timestamp.
+            let oldest_message_ts = messages
+                .chunk
+                .iter()
+                .rev()
+                .find(|ev| {
+                    serde_json::from_str::<serde_json::Value>(ev.raw().json().get())
+                        .map(|v| v.get("state_key").is_none())
+                        .unwrap_or(false)
+                })
+                .and_then(|ev| ev.timestamp)
+                .map(ts_u64);
+            Some(activity_local_from_page(&entries, oldest_message_ts))
         }
         Err(e) => {
             debug!("No history for {}: {}", room.room_id(), e);
-            RoomLocal::default()
+            None
         }
     }
 }
@@ -3581,8 +3607,9 @@ pub(crate) async fn on_room_member(
     {
         let mut locals = daemon.room_locals.lock().await;
         let local = locals.entry(room.room_id().to_owned()).or_default();
-        local.last_activity = Some(ts);
-        local.last_event_preview = Some(body.clone());
+        // A join/leave renders as a system line in the timeline, but it
+        // is not message activity: keep the bar's last real message and
+        // its place in the activity sort untouched.
         note_last_event(local, ev.event_id.as_str());
         note_event_ts(&mut local.event_ts, ev.event_id.as_ref(), ts);
     }
@@ -4183,9 +4210,11 @@ pub async fn handle_get_rooms(daemon: SharedDaemon, req: Option<u64>) {
             let mut locals = daemon.room_locals.lock().await;
             if locals.get(room.room_id()).is_none() {
                 drop(locals);
-                let local = latest_event_local(&room).await;
+                let fetched = latest_event_local(&room).await;
                 locals = daemon.room_locals.lock().await;
-                locals.entry(room.room_id().to_owned()).or_insert(local);
+                if let Some(local) = fetched {
+                    locals.entry(room.room_id().to_owned()).or_insert(local);
+                }
             }
             locals.get(room.room_id()).cloned().unwrap_or_default()
         };
