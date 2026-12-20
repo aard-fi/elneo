@@ -2041,3 +2041,56 @@ fn image_filter_keeps_pictures_and_stickers() {
     // dispatches through --picture-p, which reads it).
     assert_eq!(page[2].msgtype, "m.sticker");
 }
+
+#[test]
+fn activity_ignores_member_system_lines() {
+    fn entry(id: &str, msgtype: &str, ts: u64, body: &str) -> MessageEntry {
+        MessageEntry {
+            event_id: id.into(),
+            sender: "@a:hs".into(),
+            sender_name: None,
+            sender_avatar: None,
+            sender_trust: None,
+            body: body.into(),
+            formatted_body: None,
+            ts,
+            msgtype: msgtype.to_owned(),
+            is_own: false,
+            media: None,
+            reply_to: None,
+            thread_root: None,
+            edited: None,
+            redacted: None,
+            mentions: None,
+            reactions: None,
+            geo: None,
+            poll: None,
+        }
+    }
+
+    // Newest-first page: a join sits above the room's real last message.
+    let page = [
+        entry("$m:hs", "m.member", 400, "Bob joined the room"),
+        entry("$t:hs", "m.text", 300, "hello"),
+        entry("$old:hs", "m.text", 200, "older"),
+    ];
+    let local = activity_local_from_page(&page, Some(100));
+    assert_eq!(local.last_activity, Some(300));
+    assert_eq!(local.last_event_preview.as_deref(), Some("hello"));
+    assert_eq!(local.last_event_id.as_deref(), Some("$t:hs"));
+
+    // A window of only membership churn keeps the oldest raw timestamp
+    // as the low activity bound, not the newest join's time.
+    let all_members = [
+        entry("$m2:hs", "m.member", 500, "Carol joined the room"),
+        entry("$m1:hs", "m.member", 400, "Bob joined the room"),
+    ];
+    let local = activity_local_from_page(&all_members, Some(100));
+    assert_eq!(local.last_activity, Some(100));
+    assert_eq!(local.last_event_preview, None);
+    assert_eq!(local.last_event_id, None);
+
+    // No events and no timestamps at all: no activity.
+    let local = activity_local_from_page(&[], None);
+    assert_eq!(local.last_activity, None);
+}

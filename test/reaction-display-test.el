@@ -307,9 +307,11 @@ converts and a `create-image' answers a fake image glyph."
               ;; the tags' fetches arm straight away on a graphic
               ;; display.
               (elneo-room--insert-reaction-line
-               "$ev1" 1200 '((:key "mxc://hs/doge" :count 1)))
+               "$ev1" 1200 '((:key "mxc://hs/doge" :count 1))
+               (elneo-room--layout-classic))
               (elneo-room--insert-reaction-line
-               "$ev2" 1300 '((:key "mxc://hs/shrek" :count 2)))
+               "$ev2" 1300 '((:key "mxc://hs/shrek" :count 2))
+               (elneo-room--layout-classic))
               (mx-check "arrive: missing stickers render as tags"
                         (substring-no-properties (buffer-string))
                         (concat (mx-pad) "‹ [image react]\n"

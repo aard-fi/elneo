@@ -5,8 +5,6 @@
 ;; text it was on; PageUp / M-< move it up into the page.  A reply
 ;; jump that lands marks where RET was pressed.  Pages arrive through
 ;; `elneo-room--on-history', the path daemon pages take — no daemon.
-;; Batch Emacs never redisplays, so whether a window shows the
-;; buffer's end is stated rather than computed.
 ;;
 ;; Run: emacs -Q --batch -L lisp -l test/older-page-point-test.el
 
@@ -15,7 +13,6 @@
 
 (let ((pass 0) (fail 0)
       (requests nil)
-      (at-end t)
       buf)
   (defun mx-check (label got expected)
     (if (equal got expected)
@@ -84,9 +81,7 @@
       (mx-with-daemon (elneo-room--ret))))
 
   (defun mx-deliver (page)
-    (cl-letf (((symbol-function 'elneo-room--window-at-end-p)
-               (lambda (_w) at-end)))
-      (mx-with-daemon (elneo-room--on-history "mxtest" page))))
+    (mx-with-daemon (elneo-room--on-history "mxtest" page)))
 
   (defun mx-line-at (pos)
     (with-current-buffer buf
@@ -100,11 +95,10 @@
         (dolist (history-p '(nil t))
           (let ((what (if history-p "history in view" "end in view")))
             (mx-room)
-            (setq at-end (not history-p))
             (when history-p
               (set-window-start (selected-window)
                                 (with-current-buffer buf
-                                  (elneo-room--find-event "$n1"))))
+                                  (elneo-room--find-msg-block "$n1"))))
             (let ((start-line (mx-line-at (window-start))))
               (mx-ret)
               (mx-check (format "%s: RET asks for an older page" what)
@@ -121,8 +115,6 @@
                           t))
               (mx-check (format "%s: the window keeps its first line" what)
                         (mx-line-at (window-start)) start-line))))
-
-        (setq at-end t)
 
         ;; --- the room in a window that is not selected ---
         (mx-room)
@@ -173,13 +165,11 @@
         (mx-room)
         (set-window-start (selected-window)
                           (with-current-buffer buf
-                            (elneo-room--find-event "$n1")))
+                            (elneo-room--find-msg-block "$n1")))
         (with-current-buffer buf
           (setq elneo-room--older-mode 'anchor)
-          (goto-char (elneo-room--find-event "$n3")))
-        (setq at-end nil)
+          (goto-char (elneo-room--find-msg-block "$n3")))
         (mx-deliver (mx-page 90000 10 "t1"))
-        (setq at-end t)
         (mx-check "auto-load leaves point on its message"
                   (with-current-buffer buf
                     (elneo-room--event-id-enclosing (point)))
@@ -189,11 +179,11 @@
         (mx-room)
         (with-current-buffer buf
           (setq elneo-room--older-mode 'scroll)
-          (goto-char (elneo-room--find-event "$n3")))
+          (goto-char (elneo-room--find-msg-block "$n3")))
         (mx-deliver (mx-page 90000 10 "t1"))
         (mx-check "PageUp puts point in the older page"
                   (with-current-buffer buf
-                    (< (point) (elneo-room--find-event "$n1")))
+                    (< (point) (elneo-room--find-msg-block "$n1")))
                   t)
 
         ;; --- the parent arrives on the second page, the reader moved ---
@@ -202,7 +192,7 @@
           (mx-ret)
           (mx-deliver (mx-page 90000 10 "t1"))
           (with-current-buffer buf
-            (goto-char (elneo-room--find-event "$n2")))
+            (goto-char (elneo-room--find-msg-block "$n2")))
           (mx-deliver (mx-page 80000 10 "t2" t))
           (with-current-buffer buf
             (mx-check "the landing puts point on the parent"

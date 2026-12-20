@@ -69,6 +69,17 @@
   "Face for bare http(s) links recognized in message text."
   :group 'elneo-room)
 
+(defface elneo-room-mention-pill-face
+  '((((class color) (background light))
+     (:background "#c9d9f2" :foreground "#173a6b" :underline nil))
+    (((class color) (background dark))
+     (:background "#2e4a73" :foreground "#d9e6ff" :underline nil)))
+  "Face for user-mention pills in rich bodies.
+The mention arrives as an anchor to its own matrix.to user URL;
+this face is what tells it apart from any other link, on the
+solid-pill convention of the clients we interoperate with."
+  :group 'elneo-room)
+
 (defface elneo-room-sender
   '((t :weight bold))
   "Face for message senders."
@@ -241,12 +252,82 @@ buffers pick colors up again on their next re-render."
   :type 'boolean
   :group 'elneo-room)
 
-(defcustom elneo-open-file-function #'find-file
+(declare-function android-browse-url "android-win" (url &optional send))
+
+(defconst elneo-open-file--untrusted-modes
+  '(doc-view-mode doc-view-mode-maybe image-mode archive-mode)
+  "Modes that claim binary files this Emacs may not be able to show.
+`image-mode' is judged by `image-type-from-file-header' instead; the
+others need Ghostscript, LibreOffice or `unzip', which a phone Emacs
+usually lacks.  A mode the user installs for the same files —
+`pdf-view-mode' from pdf-tools — is trusted: installing it is their
+statement that Emacs renders PDFs here.")
+
+(defun elneo-open-file--mode-for (path)
+  "The major mode `auto-mode-alist' picks for PATH, or nil.
+Only a plain mode symbol counts; an entry that runs a chooser
+function is left to the fallback."
+  (let ((name (file-name-nondirectory path))
+        (case-fold-search t))
+    (catch 'found
+      (dolist (entry auto-mode-alist)
+        (when (and (stringp (car entry))
+                   (string-match-p (car entry) name))
+          (let ((fn (cdr-safe entry)))
+            (when (consp fn) (setq fn (car fn)))
+            (when (symbolp fn)
+              (throw 'found fn))))))))
+
+(defun elneo-open-file--mode-shows-p (path)
+  "Non-nil when a mode configured for PATH can show it on this system."
+  (let ((mode (elneo-open-file--mode-for path)))
+    (and mode
+         (fboundp mode)
+         (not (memq mode elneo-open-file--untrusted-modes)))))
+
+(defun elneo-open-file--emacs-p (path)
+  "Non-nil when PATH is a file Emacs can show on a phone.
+Pictures count when this Emacs decodes them.  Other files count when
+Emacs reads them as text, or when their name selects a mode the user
+installed for them — pdf-tools' `pdf-view-mode' for a PDF, say.
+Video, audio and unknown types have no mode and belong to an
+application; so do the stock viewers whose backend a phone lacks."
+  (or (and (display-images-p)
+           (ignore-errors (image-type-from-file-header path)))
+      (with-temp-buffer
+        (and (ignore-errors (insert-file-contents path nil 0 8192) t)
+             (not (eq buffer-file-coding-system 'no-conversion))))
+      (elneo-open-file--mode-shows-p path)))
+
+(defun elneo-open-file-default (path)
+  "Open the downloaded media file PATH the way this system expects.
+On Android, text files, pictures this Emacs decodes, and anything a
+mode the user installed can show — pdf-tools for PDFs, say — stay in
+Emacs; the rest, video and audio and archives and unknown types, goes
+to the application that claims it, so a binary never lands in a
+buffer of bytes.  The document provider turns the cache file into a
+`content://' URI first, and a system with no app for the type says so
+instead of falling back.  Elsewhere, visit PATH in Emacs
+\(`ready-player-mode' covers video and audio there)."
+  (if (and (featurep 'android)
+           (not (elneo-open-file--emacs-p path)))
+      (condition-case err
+          (android-browse-url (concat "file://" (expand-file-name path)))
+        (error
+         (message "Matrix: no application can open %s: %s"
+                  (file-name-nondirectory path)
+                  (error-message-string err))))
+    (find-file path)))
+
+(defcustom elneo-open-file-function #'elneo-open-file-default
   "Function to open a downloaded media file.
 Called with the cache file's path by `elneo-room-open-media-at-point'.
-With `ready-player-mode' active this just works for images, video
-and audio alike; a string-playing alternative is a small wrapper
-around `start-process' with mpv."
+`elneo-open-file-default' keeps text, displayable pictures, and files
+a mode you installed can show (a PDF under pdf-tools) inside Emacs on
+Android; everything else goes to another application.  Elsewhere it
+visits the file (with `ready-player-mode' active that just works for
+images, video and audio alike; a string-playing alternative is a
+small wrapper around `start-process' with mpv)."
   :type 'function
   :group 'elneo-room)
 
@@ -352,6 +433,27 @@ parent that is not loaded yet."
   :group 'elneo-room
   :type 'integer)
 
+(defcustom elneo-room-pull-reveal 'auto
+  "When a left-limit touch drag may pull the room bar out.
+`auto' enables the gesture on Android and leaves it off elsewhere;
+t enables it wherever `touchscreen-scroll' events arrive; nil
+disables it.  A visible wide bar is never folded or hidden by the
+gesture — only a hidden bar or a rail is shown or expanded, then
+reverted after the next non-scrolling command in the frame."
+  :group 'elneo-room
+  :type '(choice (const :tag "Android only" auto)
+                 (const :tag "Enable everywhere" t)
+                 (const :tag "Disable" nil)))
+
+(defcustom elneo-room-pull-reveal-threshold 40
+  "Pixels a left-to-right drag must pass at the left limit to reveal the bar.
+The gesture is recognized only when the room window is already at
+its left scroll limit and the bar is hidden or folded to the rail;
+vertical scrolling and drags away from the limit keep their normal
+touch behavior."
+  :group 'elneo-room
+  :type 'integer)
+
 ;; Declared separately and assigned with setq: a plain `defvar' with an
 ;; initial value keeps the OLD keymap object when the file is reloaded,
 ;; leaving existing buffers without the current bindings.
@@ -435,6 +537,8 @@ parent that is not loaded yet."
         ;; global state, so it works from a chat buffer too.  C-c C-o is
         ;; reserved for telega's chatbuf input options.
         (define-key map (kbd "C-c C-b") #'elneo-room-bar-options)
+        ;; Touch drag past the left scroll limit reveals the room bar.
+        (define-key map [touchscreen-scroll] #'elneo-room--touch-scroll)
         map))
 
 (defvar elneo-room--buffers (make-hash-table :test 'equal)
@@ -537,6 +641,10 @@ because a window is reused, not replaced."
 (declare-function elneo-space-browse "elneo-space" (profile room-id))
 (declare-function elneo-room-bar-find-display "elneo-room-bar" ())
 (declare-function elneo-room-bar-options "elneo-room-bar" ())
+(declare-function elneo-room-bar-reveal "elneo-room-bar" (&optional frame))
+(declare-function elneo-room-bar-revealable-p "elneo-room-bar" ())
+(declare-function touch-screen-scroll "touch-screen" (event))
+(defvar touch-screen-current-tool nil)
 (declare-function elneo-room-actions-dispatch "elneo-transient" ())
 (declare-function elneo-dired-pick-for-buffer "elneo-dired"
                   (room-buffer dir))
@@ -706,8 +814,10 @@ disk store, a thread view never saves one and seeds the empty pair."
   (setq-local elneo-room--jump-pages 0)
   (setq-local elneo-room--pending-jump-event-id nil)
   (setq-local elneo-room--backfilled nil)
+  (setq-local elneo-room--refetching nil)
   (setq-local elneo-room--media-pending (make-hash-table :test 'equal))
   (setq-local elneo-room--history-retries 0)
+  (setq-local elneo-room--history-generation 0)
   (setq-local elneo-room--older-mode 'anchor))
 
 (defun elneo-room--buffer (room)
@@ -784,8 +894,20 @@ server counts unread — see `elneo-room--advance-read-marker'.")
 (defvar-local elneo-room--backfilled nil
   "Buffer-local: non-nil once the first history page has landed.")
 
+(defvar-local elneo-room--refetching nil
+  "Buffer-local: non-nil while a refill replaces the rendered page.
+The old page stays on screen and `elneo-room--backfilled' stays true
+while the request is in flight; the next history answer renders a
+fresh first page.")
+
 (defvar-local elneo-room--loading-older nil
   "Buffer-local: non-nil while an older history page is in flight.")
+
+(defvar-local elneo-room--history-generation 0
+  "Buffer-local: generation of the newest history request.
+Bumped when a request goes out and when a refill invalidates the
+outstanding ones; a response callback only handles its own answer
+while the number still matches.")
 
 (defvar-local elneo-room--older-last nil
   "Buffer-local: time of the last older-page request.
@@ -793,9 +915,10 @@ Rate-limits the auto-load triggered at the top of the buffer.")
 
 (defvar-local elneo-room--older-mode nil
   "Buffer-local: how the next older page should land.
-`anchor' keeps the first visible message stable (auto-load from
-wheel-up); `scroll' moves the view up into the fresh page (PageUp,
-M-<).  Consumed by `elneo-room--on-history'.")
+`anchor' keeps the view and point where they were (auto-load,
+reply jumps); `scroll' moves the view and point up a screen into
+the fresh page (PageUp, M-<).  Consumed by
+`elneo-room--on-history'.")
 
 (defvar-local elneo-room--keys-timer nil
   "Buffer-local: debounce timer for the room-keys re-backfill.")
@@ -833,7 +956,8 @@ newest version always renders in place.  `=' pops them up.")
 (defvar-local elneo-room--jump-origin nil
   "Buffer-local: marker where the latest jump was asked for.
 The landing pushes it on the mark ring, wherever point has moved
-while older pages were searched.")
+while older pages were searched.  Freed when the jump lands or is
+given up; a consumed jump leaves nothing for a later `C-x C-x'.")
 
 (defvar-local elneo-room--pending-jump-event-id nil
   "Buffer-local: event id to jump to once the first history page
@@ -869,6 +993,94 @@ Live messages are inserted there; it advances past inserted text.")
 (defvar-local elneo-room--input-beg nil
   "Buffer-local: marker at the start of the writable draft area.")
 
+(defun elneo-room--scroll-to-reveal-cursor-p (window)
+  "Return non-nil when redisplay should reveal WINDOW's cursor line.
+Installed buffer-locally as `make-cursor-line-fully-visible'.  Nil at
+`point-max' keeps the draft's partly visible last line from snapping
+the view back after a scroll (Emacs bug#82015)."
+  (with-current-buffer (window-buffer window)
+    (< (window-point window) (point-max))))
+
+(defvar-local elneo-room--pull-state nil
+  "Active room-bar pull gesture: (TOOL . STATE) or nil.
+TOOL is the `touch-screen-current-tool' list the state belongs to;
+STATE is nil, (H . V) with accumulated pixels, or `done'.")
+
+(defun elneo-room--pull-step (state dx dy at-left threshold)
+  "Advance a room-bar pull gesture by DX DY pixels.
+STATE is nil, (H . V) or `done'.  AT-LEFT is non-nil when the
+window cannot scroll left any further.  THRESHOLD is in pixels.
+Return (NEXT-STATE . ACTION); ACTION is `delegate', `continue',
+`pull' or `consume'."
+  (cond
+   ((eq state 'done)
+    (cons 'done 'consume))
+   ((null state)
+    (if (and at-left (< dx 0) (> (abs dx) (abs dy)))
+        (let ((h (- dx))
+              (v (abs dy)))
+          (if (>= h threshold)
+              (cons 'done 'pull)
+            (cons (cons h v) 'continue)))
+      (cons nil 'delegate)))
+   (t
+    (let* ((h (- (car state) dx))
+           (v (+ (cdr state) (abs dy))))
+      (cond
+       ((or (<= h 0) (<= h v))
+        (cons nil 'delegate))
+       ((>= h threshold)
+        (cons 'done 'pull))
+       (t
+        (cons (cons h v) 'continue)))))))
+
+(defun elneo-room--touch-scroll-default (event)
+  "Run the default touch scroll handler for EVENT."
+  (when (fboundp 'touch-screen-scroll)
+    (touch-screen-scroll event)))
+
+(defun elneo-room--pull-reveal-enabled-p ()
+  "Non-nil when `elneo-room-pull-reveal' enables the pull gesture."
+  (if (eq elneo-room-pull-reveal 'auto)
+      (featurep 'android)
+    elneo-room-pull-reveal))
+
+(defun elneo-room--touch-scroll (event)
+  "Handle touch scrolling in a room buffer.
+A left-to-right drag that starts at the room window's left scroll
+limit and continues for `elneo-room-pull-reveal-threshold' pixels
+reveals the room bar and consumes the rest of the gesture; every
+other gesture scrolls normally with `touch-screen-scroll'."
+  (interactive "e")
+  (let* ((window (nth 1 event))
+         (dx (nth 2 event))
+         (dy (nth 3 event))
+         (tool (and (boundp 'touch-screen-current-tool)
+                    touch-screen-current-tool))
+         (tracked (car-safe elneo-room--pull-state))
+         (state (and (eq tracked tool)
+                     (cdr-safe elneo-room--pull-state))))
+    (if (or (not (elneo-room--pull-reveal-enabled-p))
+            (null tool)
+            (not (windowp window))
+            (not (eq (window-buffer window) (current-buffer))))
+        (elneo-room--touch-scroll-default event)
+      (let ((at-left
+             (and (fboundp 'elneo-room-bar-revealable-p)
+                  (elneo-room-bar-revealable-p)
+                  (zerop (window-hscroll window))
+                  (zerop (or (nth 7 tool) 0)))))
+        (pcase-let ((`(,next . ,action)
+                     (elneo-room--pull-step
+                      state dx dy at-left
+                      elneo-room-pull-reveal-threshold)))
+          (setq elneo-room--pull-state (cons tool next))
+          (pcase action
+            ('pull (elneo-room-bar-reveal (window-frame window)))
+            ('delegate (elneo-room--touch-scroll-default event))
+            ('continue nil)
+            ('consume nil)))))))
+
 (define-derived-mode elneo-room-mode fundamental-mode "Matrix Room"
   "Major mode for a Matrix room buffer.
 The buffer ends in a writable input area: RET there sends the
@@ -888,6 +1100,9 @@ them the same way (tags into the draft, nothing sent until RET)."
   ;; continuation lines indented to the body column, matching the hard
   ;; newlines inside messages (laid by `elneo-room--append-messages').
   (setq-local word-wrap t)
+  ;; Don't recenter on the draft's partly visible last line.
+  (setq-local make-cursor-line-fully-visible
+              #'elneo-room--scroll-to-reveal-cursor-p)
   (add-hook 'post-command-hook #'elneo-room--post-command nil t)
   (add-hook 'kill-buffer-hook #'elneo-room--draft-kill-save nil t)
   ;; Spell-checking other people's messages is noise: opt out of plain
@@ -921,11 +1136,13 @@ content; invalidate so the next (re-)entry fetches fresh history."
                         (equal (buffer-local-value 'elneo-room--profile buffer)
                                profile))
                (with-current-buffer buffer
-                 (setq elneo-room--backfilled nil
-                       elneo-room--end-token nil
+                 (elneo-room--begin-refill)
+                 (setq elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
-                 (elneo-room--jump-stop)
+                 ;; The token belonged to the replaced daemon; drop it
+                 ;; even though the old page stays visible, so a failed
+                 ;; refresh leaves no paging against the new session.
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  ;; Receipt state is daemon-side too: the seed pass
@@ -948,11 +1165,12 @@ content; invalidate so the next (re-)entry fetches fresh history."
                         (equal (buffer-local-value 'elneo-room--profile buffer)
                                profile))
                (with-current-buffer buffer
-                 (setq elneo-room--backfilled nil
-                       elneo-room--end-token nil
+                 (elneo-room--begin-refill)
+                 (setq elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
-                 (elneo-room--jump-stop)
+                 ;; Same as the room loop: the old page's token names the
+                 ;; replaced daemon and must not page the new session.
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  (setq elneo-room--read-check-id nil)
@@ -991,13 +1209,15 @@ content; invalidate so the next (re-)entry fetches fresh history."
 
 (defun elneo-room--insert-day-separator (ts)
   "Insert a day separator for local date of millisecond timestamp TS."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (beg (point)))
     ;; Only the date itself carries the face — the blank line before it
     ;; must stay unpropertized so no face attribute ever shows there.
     (insert "\n"
             (propertize (elneo-room--day ts)
                         'face 'elneo-room-day-separator)
-            "\n")))
+            "\n")
+    (put-text-property beg (point) 'read-only t)))
 
 (defun elneo-room--sender-name (msg)
   "Display name for message plist MSG."
@@ -1242,13 +1462,73 @@ Emacs has no theme-change hook; `load-theme'/`enable-theme'/
 (defconst elneo-room--avatar-width 2
   "Columns of the avatar cell (before its trailing space).")
 
+(defun elneo-room--make-layout (column available)
+  "Return a layout value with the body at COLUMN in AVAILABLE columns.
+The value is a plist holding :column, :width, the indent/wrap-prefix
+string in :indent, and :available."
+  (list :column column
+        :width (- available column)
+        :indent (make-string column ?\s)
+        :available available))
+
+(cl-defun elneo-room--layout-classic
+    (&key (avatars elneo-room-avatars)
+          (sender-width elneo-room-sender-width)
+          (window-width (or (window-body-width
+                             (get-buffer-window (current-buffer) t))
+                            80)))
+  "Return the classic layout value for this buffer.
+AVATARS, SENDER-WIDTH and WINDOW-WIDTH default to the buffer's
+`elneo-room-avatars', `elneo-room-sender-width' and window body
+width."
+  (elneo-room--make-layout
+   (+ (if avatars (1+ elneo-room--avatar-width) 0)
+      elneo-room--ts-width sender-width 1)
+   window-width))
+
+(defun elneo-room--layout-column (layout)
+  "Body start column of LAYOUT."
+  (plist-get layout :column))
+
+(defun elneo-room--layout-width (layout)
+  "Content columns available at the body column in LAYOUT."
+  (plist-get layout :width))
+
+(defun elneo-room--layout-indent (layout)
+  "Spaces string used for hard indents and `wrap-prefix' in LAYOUT."
+  (plist-get layout :indent))
+
+(defun elneo-room--layout-available (layout)
+  "Total columns available to a block in LAYOUT."
+  (plist-get layout :available))
+
+(defun elneo-room--layout-indent-newlines (text layout)
+  "TEXT with hard newlines indented to LAYOUT's body column."
+  (replace-regexp-in-string
+   "\n" (concat "\n" (elneo-room--layout-indent layout))
+   text))
+
+(defun elneo-room--layout-quote-width (layout)
+  "Columns available for quote text in LAYOUT."
+  (max 20 (- (elneo-room--layout-width layout) 3)))
+
+(defun elneo-room--layout-at (pos)
+  "Layout stored at POS, or the classic layout when none is stored."
+  (or (get-text-property pos 'elneo-room-layout)
+      (elneo-room--layout-classic)))
+
+(defun elneo-room--stamp-layout (beg end layout)
+  "Record LAYOUT and its wrap-prefix over BEG..END."
+  (put-text-property beg end 'elneo-room-layout layout)
+  (put-text-property beg end 'wrap-prefix (elneo-room--layout-indent layout)))
+
 (defun elneo-room--body-column ()
   "Column where message bodies start (after time and sender).
 The avatar column, when `elneo-room-avatars' is on in this buffer,
 shifts the whole layout right accordingly — hard newlines, soft-wrap
-continuations and reply/image second lines all line up with it."
-  (+ (if elneo-room-avatars (1+ elneo-room--avatar-width) 0)
-     elneo-room--ts-width elneo-room-sender-width 1))
+continuations and reply/image second lines all line up with it.
+Compatibility wrapper around `elneo-room--layout-classic'."
+  (elneo-room--layout-column (elneo-room--layout-classic)))
 
 (defun elneo-room--pad-to-width (text width)
   "TEXT padded with spaces to display WIDTH columns.
@@ -1262,28 +1542,28 @@ per character) would misalign the body column."
 Soft-wrapped continuation lines indent via the message block's
 `wrap-prefix'; this lines up the hard newlines a sender typed the
 same way."
-  (replace-regexp-in-string
-   "\n" (concat "\n" (make-string (elneo-room--body-column) ?\s))
-   text))
+  (elneo-room--layout-indent-newlines
+   text (elneo-room--layout-classic)))
 
-(defun elneo-room--indent-region-newlines (beg end)
-  "Indent the hard newlines between BEG and END to the body column.
+(defun elneo-room--indent-region-newlines (beg end layout)
+  "Indent the hard newlines between BEG and END to LAYOUT's column.
 The property-preserving variant for rendered rich bodies; END may
 move as text is inserted (markers track it, numbers do not — pass a
 marker)."
   (let ((inhibit-read-only t)
+        (indent (elneo-room--layout-indent layout))
         (end (if (markerp end) end (copy-marker end))))
     (save-excursion
       (goto-char beg)
       (while (search-forward "\n" end t)
         (when (< (point) (marker-position end))
-          (insert (make-string (elneo-room--body-column) ?\s)))))))
+          (insert indent))))))
 
 (defun elneo-room--wrap-prefix ()
   "The `wrap-prefix' string for message blocks: body-column spaces.
 Soft-wrapped continuation lines render with it; the first line is
 never prefixed, and the draft area keeps the full window width."
-  (make-string (elneo-room--body-column) ?\s))
+  (elneo-room--layout-indent (elneo-room--layout-classic)))
 
 ;;; Sender avatars
 
@@ -1359,16 +1639,23 @@ so neither the window view nor any position after it can shift."
                                pos 'elneo-room-avatar-src nil limit)
                               limit))
               ;; The src property covers exactly the placeholder cell;
-              ;; replace it with the equally wide image cell and keep
-              ;; the property, so a later pass skips it.  delete-region
-              ;; leaves point wherever it was — insert back at the
-              ;; cell, not at point.
-              (delete-region pos (+ pos elneo-room--avatar-width))
-              (save-excursion
-                (goto-char pos)
-                (insert (propertize img 'elneo-room-avatar-image t
-                                    'elneo-room-avatar-src mxc
-                                    'read-only t)))
+              ;; replace it with the equally wide image cell and carry
+              ;; the block membership and wrap prefix across.  delete-
+              ;; region leaves point wherever it was — insert back at
+              ;; the cell, not at point.
+              (let ((block-id (get-text-property pos 'elneo-room-msg-block))
+                    (wrap (get-text-property pos 'wrap-prefix))
+                    (end (+ pos elneo-room--avatar-width)))
+                (delete-region pos end)
+                (save-excursion
+                  (goto-char pos)
+                  (insert (propertize img 'elneo-room-avatar-image t
+                                      'elneo-room-avatar-src mxc
+                                      'read-only t))
+                  (when block-id
+                    (put-text-property pos end 'elneo-room-msg-block block-id))
+                  (when wrap
+                    (put-text-property pos end 'wrap-prefix wrap))))
               (setq pos (+ pos elneo-room--avatar-width)))))))))
 
 (defun elneo-room--strip-reply-fallback (body)
@@ -1425,13 +1712,11 @@ Media messages become a bare type tag; bodies collapse to one line."
   "Display columns available for content at the body column.
 The window's body width (80 when the buffer is not displayed) minus
 the body indent; callers floor it to taste."
-  (- (or (window-body-width (get-buffer-window (current-buffer) t))
-         80)
-     (elneo-room--body-column)))
+  (elneo-room--layout-width (elneo-room--layout-classic)))
 
 (defun elneo-room--quote-width ()
   "Columns available for quote text after the indent and marker."
-  (max 20 (- (elneo-room--body-width) 3)))
+  (elneo-room--layout-quote-width (elneo-room--layout-classic)))
 
 (defvar-local elneo-room--members nil
   "Buffer-local: cached member roster of this room.
@@ -1440,11 +1725,11 @@ a display name).  Fetched on room open and refreshed whenever a
 membership event arrives; store-backed, so it costs no homeserver
 round trip.")
 
-(defun elneo-room--insert-quote (reply-to)
+(defun elneo-room--insert-quote (reply-to layout)
   "Insert the reply quote for a reply to event REPLY-TO, at point.
 Point must sit right after the sender name on the message's first
-line; the quote is padded to the body column so it lines up with
-the reply body on the next line.  The quote carries
+line; the quote is padded to LAYOUT's body column so it lines up
+with the reply body on the next line.  The quote carries
 `elneo-room-reply-target' so RET can jump to the parent.  In
 `full' style a quoted image runs through the normal thumbnail
 pipeline under a synthetic \"PARENT#quote\" event id — everything
@@ -1462,7 +1747,7 @@ the buffer's property layout (see
          (inhibit-read-only t)
          (beg (progn
                 (insert (make-string
-                         (max 0 (- (elneo-room--body-column)
+                         (max 0 (- (elneo-room--layout-column layout)
                                    (current-column)))
                          ?\s))
                 (point)))
@@ -1505,11 +1790,13 @@ the buffer's property layout (see
                        'elneo-room-media t
                        'elneo-room-media-thumb t
                        'elneo-room-media-data (plist-get parent :media)
+                       'elneo-room-layout layout
                        'elneo-room-event-id (concat reply-to "#quote"))
                       " ")
               (setq img-end (1- (point))))
           (insert (truncate-string-to-width
-                   text (elneo-room--quote-width) nil nil "…"))))))
+                   text (elneo-room--layout-quote-width layout)
+                   nil nil "…"))))))
     (put-text-property beg (point) 'elneo-room-quote t)
     (put-text-property beg (point) 'elneo-room-reply-target reply-to)
     (put-text-property beg (point) 'face 'elneo-room-reply-quote-face)
@@ -1558,16 +1845,13 @@ deletes exactly one).  Everything else — including anything the
 (defun elneo-room--reaction-image-glyph (mxc)
   "An image object for reaction-image MXC, or nil when it shows nothing.
 The sticker (the file the cache holds) renders through
-`elneo--image-for-display' so a format this Emacs cannot decode
-still shows, kept to at most two text lines tall."
+`elneo-room--media-display-image' so a format this Emacs cannot
+decode still shows, kept to at most two text lines tall."
   (and mxc
-       (when-let* ((file (elneo-client--reaction-file mxc))
-                   (display (elneo--image-for-display file)))
-         (condition-case nil
-             (create-image display nil nil :ascent 100
-                           :max-height (* 2 (default-font-height))
-                           :max-width (* 8 (default-font-width)))
-           (error nil)))))
+       (when-let* ((file (elneo-client--reaction-file mxc)))
+         (elneo-room--media-display-image file
+                                          (* 8 (default-font-width))
+                                          (* 2 (default-font-height))))))
 
 (defun elneo-room--reaction-image-cell (mxc)
   "The cell of the image reaction with MXC: the sticker, or its tag.
@@ -1640,18 +1924,63 @@ colliding with its own count.  Keys render inert — see
                             (format " ×%d" count)))
                   'face face))))
 
+(defun elneo-room--reaction-row-bounds (event-id)
+  "Cons (BEG . END) of EVENT-ID's reaction row, or nil.
+The row is located by `elneo-room-reaction-line' inside EVENT-ID's
+block; without block membership it falls back to an event-id scan."
+  (let* ((block (elneo-room--msg-block-bounds event-id))
+         (limit (or (and block (cdr block)) (point-max)))
+         (pos (or (and block (car block)) (point-min)))
+         found)
+    (while (and (< pos limit) (not found))
+      (if (and (get-text-property pos 'elneo-room-reaction-line)
+               (or block
+                   (equal (get-text-property pos 'elneo-room-event-id)
+                          event-id)))
+          (setq found pos)
+        (setq pos (or (next-single-property-change
+                       pos 'elneo-room-reaction-line nil limit)
+                      limit))))
+    (when found
+      (let* ((run-end (elneo-room--property-run-end
+                       found 'elneo-room-reaction-line
+                       (get-text-property found 'elneo-room-reaction-line)))
+             (line-end (save-excursion
+                         (goto-char found)
+                         (line-end-position)))
+             (line-bound (if (< line-end (point-max))
+                             (1+ line-end)
+                           line-end))
+             (end (min run-end line-bound)))
+        ;; Rows may stop before the newline; include it.
+        (when (and (< end (point-max))
+                   (eq (char-after end) ?\n))
+          (setq end (1+ end)))
+        (cons found end)))))
+
 (defun elneo-room--redraw-reaction-line (pos)
-  "Redraw the reaction line starting at POS from the room's reactions table."
-  (let ((inhibit-read-only t)
-        (event-id (get-text-property pos 'elneo-room-event-id))
-        (ts (get-text-property pos 'elneo-room-ts)))
-    (goto-char pos)
-    (delete-region (line-beginning-position)
-                   (min (point-max) (1+ (line-end-position))))
-    (elneo-room--insert-reaction-line
-     event-id ts
-     (and (hash-table-p elneo-room--reactions)
-          (gethash event-id elneo-room--reactions)))))
+  "Redraw the reaction row at POS from the room's reactions table.
+POS identifies the row; its exact bounds come from the row property."
+  (let* ((event-id (get-text-property pos 'elneo-room-event-id))
+         (row (and event-id (elneo-room--reaction-row-bounds event-id))))
+    (when row
+      (let* ((beg (car row))
+             (end (cdr row))
+             (ts (get-text-property beg 'elneo-room-ts))
+             (block-id (get-text-property beg 'elneo-room-msg-block))
+             (layout (elneo-room--layout-at beg))
+             (inhibit-read-only t))
+        (save-excursion
+          (goto-char beg)
+          (delete-region beg end)
+          (elneo-room--insert-reaction-line
+           event-id ts
+           (and (hash-table-p elneo-room--reactions)
+                (gethash event-id elneo-room--reactions))
+           layout)
+          (when block-id
+            (elneo-room--stamp-msg-block beg (point) block-id))
+          (elneo-room--stamp-layout beg (point) layout))))))
 
 (defun elneo-room--reactions-arrived ()
   "Redraw this room buffer's reaction cells with arrived images.
@@ -1693,41 +2022,43 @@ looping."
             ;; the event-ids already drawn (see above).
             (goto-char (point-min)))))))))
 
-(defun elneo-room--insert-reaction-line (event-id ts entries)
+(defun elneo-room--insert-reaction-line (event-id ts entries layout)
   "Insert the aggregated reaction line for EVENT-ID below point.
-TS is the target message's timestamp (day separators and read
-marking key on it).  The `‹' marker keeps reactions visually
-separate from emoji typed into message bodies; own keys render
-bold.  Image reactions render their sticker or, until it arrives,
-an `[image react]' tag; text keys show quoted and every count
-renders as a separate `×N' — see
+LAYOUT supplies the row indent.  TS is the target message's
+timestamp (day separators and read marking key on it).  The `‹'
+marker keeps reactions visually separate from emoji typed into
+message bodies; own keys render bold.  Image reactions render their
+sticker or, until it arrives, an `[image react]' tag; text keys
+show quoted and every count renders as a separate `×N' — see
 `elneo-room--reaction-entry-cell'."
   (let ((beg (point))
         (inhibit-read-only t))
-    (insert (make-string (elneo-room--body-column) ?\s))
+    (insert (elneo-room--layout-indent layout))
     (insert (propertize "‹ " 'face 'elneo-room-reaction))
     (when entries
       (insert (mapconcat #'elneo-room--reaction-entry-cell entries " ")))
     (insert "\n")
     (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
-    ;; The ts covers the trailing newline too — same property layout
-    ;; as the message lines (see `elneo-room--append-messages').
+    ;; The ts and reaction-row properties cover the trailing newline
+    ;; too — the row is a complete block row.
     (put-text-property beg (point) 'elneo-room-ts ts)
-    (put-text-property beg (1- (point)) 'elneo-room-reaction-line t)))
+    (put-text-property beg (point) 'elneo-room-layout layout)
+    (put-text-property beg (point) 'elneo-room-reaction-line t)))
 
 (defun elneo-room--poll-vote-mark (own)
   "The per-option mark of an own/!own poll selection."
   (if own "☑" "☐"))
 
-(defun elneo-room--insert-poll-block (event-id ts poll)
+(defun elneo-room--insert-poll-block (event-id ts poll layout)
   "Insert the option lines of the poll POLL (a plist, the
-`elneo-client--poll-plist' shape) below point.  TS is the poll
-start's timestamp.  Each option line carries `elneo-room-poll-line'
-(what the block-bounds walk and the re-renderers key on) and
-`elneo-room-poll-option' (the answer id the vote command sends);
-counts and the own marks come from the daemon's aggregate — an
-undisclosed running poll shows only the own marks.  The block ends
-with point after its last newline; a reaction line may follow."
+`elneo-client--poll-plist' shape) below point.  LAYOUT supplies the
+row indent.  TS is the poll start's timestamp.  Each option line
+carries `elneo-room-poll-line' (what the re-renderers and poll
+commands key on) and `elneo-room-poll-option' (the answer id the
+vote command sends); counts and the own marks come from the
+daemon's aggregate — an undisclosed running poll shows only the own
+marks.  The block ends with point after its last newline; a
+reaction line may follow."
   (let ((inhibit-read-only t)
         (ended (plist-get poll :ended))
         (multi (> (or (plist-get poll :max-selections) 1) 1)))
@@ -1736,7 +2067,7 @@ with point after its last newline; a reaction line may follow."
              (own (plist-get opt :own))
              (count (plist-get opt :count))
              (beg (point))
-             (line (concat (make-string (elneo-room--body-column) ?\s)
+             (line (concat (elneo-room--layout-indent layout)
                            (elneo-room--poll-vote-mark own) " " text
                            (when (> (or count 0) 0) (format " (%d)" count)))))
         (insert (propertize line 'face (if own 'elneo-room-poll-own 'elneo-room-poll)))
@@ -1748,6 +2079,7 @@ with point after its last newline; a reaction line may follow."
         (put-text-property beg (1- (point)) 'elneo-room-poll-line t)
         (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
         (put-text-property beg (point) 'elneo-room-ts ts)
+        (put-text-property beg (point) 'elneo-room-layout layout)
         (put-text-property beg (line-end-position) 'elneo-room-poll-option
                            (plist-get opt :id))
         ;; A count carries the voter list only when the aggregate
@@ -1763,7 +2095,8 @@ with point after its last newline; a reaction line may follow."
         (insert "\n")
         (put-text-property beg (1- (point)) 'elneo-room-poll-line t)
         (put-text-property beg (1- (point)) 'elneo-room-event-id event-id)
-        (put-text-property beg (point) 'elneo-room-ts ts)))))
+        (put-text-property beg (point) 'elneo-room-ts ts)
+        (put-text-property beg (point) 'elneo-room-layout layout)))))
 
 ;;; Rich (HTML) bodies
 
@@ -1870,16 +2203,17 @@ the replaced elements' src and height attributes, in order."
    ;; Text or nil: unchanged.
    (t (cons node srcs))))
 
-(defun elneo-room--insert-rich-body (msg)
+(defun elneo-room--insert-rich-body (msg layout)
   "Insert MSG's formatted body at point, rendered by shr.
+LAYOUT supplies the content width and hard-newline indent.
 Images become placeholders; with
 `elneo-room-load-embedded-images' on, `mxc://' ones carry the
 media properties the thumbnail pipeline fetches on scroll, the
 fetched image later replacing the span from its own line under
 this one.  The
 whole region carries `elneo-room-rich-block' with the event id,
-so `elneo-room--replace-message' can delete a multi-line body
-(something only rich bodies produce) as one block."
+so image placement can see a multi-line body (something only rich
+bodies produce) as one block."
   (let* ((html (plist-get msg :formatted-body))
          (event-id (plist-get msg :event-id))
          (html (if (plist-get msg :reply-to)
@@ -1900,7 +2234,7 @@ so `elneo-room--replace-message' can delete a multi-line body
          (start (point))
          ;; Block content (pre blocks especially) fills to this width;
          ;; inline markup is unaffected by it.
-         (shr-width (max 20 (elneo-room--body-width)))
+         (shr-width (max 20 (elneo-room--layout-width layout)))
          (shr-inhibit-images t)
          ;; Columns, not pixels: shr-use-fonts would reinterpret the
          ;; integer shr-width as a multiple of the frame's char width.
@@ -1924,11 +2258,14 @@ so `elneo-room--replace-message' can delete a multi-line body
     ;; shr starts each block on a fresh line at column 0; indent those
     ;; hard newlines to the body column like plain bodies do, so the
     ;; two renderings line up.
-    (elneo-room--indent-region-newlines start (copy-marker (point)))
+    (elneo-room--indent-region-newlines start (copy-marker (point)) layout)
     ;; Pills ride the sender's anchors; a bare URL in the same rich
     ;; body renders plain — linkify the region it missed (shr links
     ;; only its anchors, and this pass skips exactly those).
     (elneo-room--linkify-rich start (point))
+    ;; A user anchor is a mention: the pill face on its display text
+    ;; (shr styles it as any other link).
+    (elneo-room--pillify-rich start (point))
     (put-text-property start (point) 'elneo-room-rich-block event-id)
     (setq finish (copy-marker (point)))
     (save-excursion
@@ -1961,6 +2298,7 @@ so `elneo-room--replace-message' can delete a multi-line body
                            'elneo-room-media-height
                            (elneo-room--rich-image-height
                             (cdr (assq 'height spec)))
+                           'elneo-room-layout layout
                            'elneo-room-event-id
                            (concat event-id "#img" (number-to-string n)))
              ;; Not loadable (or an http(s) URL: never fetch those):
@@ -2084,14 +2422,19 @@ survive — `elneo-room--render-first-page' re-lays them."
          (entries
           (delq nil
                 (mapcar (lambda (id)
-                          (let* ((msg (copy-sequence
-                                       (gethash id elneo-room--seen)))
-                                 (reacts (and (hash-table-p
-                                               elneo-room--reactions)
-                                              (gethash id
-                                                       elneo-room--reactions))))
-                            (when reacts
-                              (plist-put msg :reactions reacts))
+                          (let ((msg (copy-sequence
+                                      (gethash id elneo-room--seen))))
+                            ;; A cleared reaction row (a present nil
+                            ;; entry) must not come back from the stale
+                            ;; plist; absent entries leave the shape
+                            ;; untouched.
+                            (when (hash-table-p elneo-room--reactions)
+                              (let* ((missing (make-symbol "missing"))
+                                     (reacts (gethash id
+                                                      elneo-room--reactions
+                                                      missing)))
+                                (unless (eq reacts missing)
+                                  (plist-put msg :reactions reacts))))
                             msg))
                         (elneo-room--ordered-event-ids)))))
     (elneo-room--render-first-page
@@ -2176,6 +2519,34 @@ already links."
                    'mouse-face 'highlight
                    'keymap elneo-room--url-keymap
                    'help-echo "mouse-1: open in browser, w: copy"))))))))
+
+(defun elneo-room--pillify-rich (start end)
+  "Give END-bounded rich region's user anchors the pill face.
+An Element mention is an anchor to its own matrix.to user URL, and
+shr renders its display text as any other link — the face is what
+tells it apart.  The @room mention rides the same anchor shape."
+  (save-excursion
+    (goto-char start)
+    (while (< (point) end)
+      (let* ((val (get-text-property (point) 'shr-url))
+             (next (or (next-single-property-change
+                        (point) 'shr-url nil end)
+                       end)))
+        (when (and (stringp val)
+                   (string-prefix-p "https://matrix.to/#/" val)
+                   (string-prefix-p
+                    "@" (elneo-room--url-unescape
+                         (substring val (length "https://matrix.to/#/")))))
+          (let ((face (get-text-property (point) 'face)))
+            ;; The pill face leads the merge: first face wins per
+            ;; attribute, so its look is guaranteed; attributes it
+            ;; leaves unspecified (underline) fall through to the
+            ;; anchor's own.
+            (put-text-property (point) next 'face
+                               (if face
+                                   (list 'elneo-room-mention-pill-face face)
+                                 'elneo-room-mention-pill-face))))
+        (goto-char next)))))
 
 (defun elneo-room--link-prop-near-point (prop)
   "Value of text property PROP at point, or one char back.
@@ -2363,11 +2734,11 @@ parsed — a location message then renders as an inert tag."
       (format "https://www.openstreetmap.org/?mlat=%s&mlon=%s#map=17/%s/%s"
               lat lon lat lon))))
 
-(defun elneo-room--insert-video-preview (media event-id body)
+(defun elneo-room--insert-video-preview (media event-id body layout)
   "Insert a thumbnailed video's preview block at point.
 Two lines: the picture-shaped placeholder for MEDIA's thumbnail —
 the fetch scan keys on `elneo-room-media-thumb' and replaces it with
-the sender's frame — then, indented to the body column, the
+the sender's frame — then, indented to LAYOUT's body column, the
 download-on-demand tag.  The tag keeps the video visibly a video
 after the fetch and keeps open/save where they always were; BODY
 fills the placeholder like a picture's caption and, like one, rides
@@ -2383,9 +2754,10 @@ at the body column."
            'elneo-room-media-data media
            'elneo-room-media-name (elneo-room--media-name media)
            'elneo-room-media-caption body
+           'elneo-room-layout layout
            'elneo-room-event-id event-id))
   (insert "\n"
-          (make-string (elneo-room--body-column) ?\s)
+          (elneo-room--layout-indent layout)
           (propertize
            (let ((name (elneo-room--media-name media)))
              (if name
@@ -2395,10 +2767,12 @@ at the body column."
            'elneo-room-media t
            'elneo-room-media-data media
            'elneo-room-media-name (elneo-room--media-name media)
+           'elneo-room-layout layout
            'elneo-room-event-id event-id)))
 
-(defun elneo-room--insert-body (msg)
+(defun elneo-room--insert-body (msg layout)
   "Insert the body of message plist MSG at point.
+LAYOUT supplies the body column and content width.
 One arm per body shape: a member system line, a redacted marker,
 undecryptable, a rich (shr-rendered) body, a picture placeholder, a
 thumbnailed video's preview, a voice waveform, a location tag, a
@@ -2407,9 +2781,8 @@ rich body and the video preview are the shapes that insert
 themselves (returning \"\", since the cond result is inserted): the
 preview needs a tag line of its own below the image.  The rich body
 is the one shape that may span several lines of body text; its
-region carries `elneo-room-rich-block' so
-`elneo-room--replace-message' deletes it as one block.  The name
-line and the per-message markers are the callers'."
+region carries `elneo-room-rich-block' for image placement.  The
+name line and the per-message markers are the callers'."
   (let* ((reply-to (plist-get msg :reply-to))
          (body (if reply-to (elneo-room--strip-reply-fallback (plist-get msg :body))
                  (plist-get msg :body)))
@@ -2433,14 +2806,14 @@ line and the per-message markers are the callers'."
                             "[redacted]")
                           'face 'elneo-room-redacted))
              ((string= msgtype "m.undecryptable")
-              (propertize (elneo-room--indent-newlines body)
+              (propertize (elneo-room--layout-indent-newlines body layout)
                           'face 'elneo-room-undecryptable))
              ((and formatted-body elneo-room-rich-bodies
                    (member msgtype '("m.text" "m.notice" "m.emote"))
                    (fboundp 'libxml-parse-html-region))
               ;; Rich body: shr renders it (faces, quotes, code), which
               ;; may span several lines — the only multi-line body.
-              (elneo-room--insert-rich-body msg)
+              (elneo-room--insert-rich-body msg layout)
               "")
              ((elneo-room--picture-p msgtype)
               ;; Placeholder for a picture (image or sticker); replaced
@@ -2461,6 +2834,7 @@ line and the per-message markers are the callers'."
                  'elneo-room-media-data media
                  'elneo-room-media-name (elneo-room--media-name media)
                  'elneo-room-media-caption body
+                 'elneo-room-layout layout
                  'elneo-room-event-id event-id)))
              ((and (string= msgtype "m.audio") media (alist-get 'voice media))
               ;; Voice note (MSC3245): waveform bars plus duration,
@@ -2493,7 +2867,7 @@ line and the per-message markers are the callers'."
               ;; preview, so the video never stops being a video — and
               ;; like the rich body and the voice note, this arm inserts
               ;; itself and hands the cond a no-op string.
-              (elneo-room--insert-video-preview media event-id body)
+              (elneo-room--insert-video-preview media event-id body layout)
               "")
              ((and (member msgtype '("m.file" "m.video" "m.audio")) media)
               ;; Openable media: download on demand, then
@@ -2517,17 +2891,13 @@ line and the per-message markers are the callers'."
              ((and msgtype
                    (not (member msgtype '("m.text" "m.notice" "m.emote"))))
               ;; Media and other non-text content, kept for context.
-              (propertize (elneo-room--indent-newlines body) 'face 'shadow))
-             (t (elneo-room--indent-newlines
-                 (elneo-room--linkify-string body)))))))
+              (propertize (elneo-room--layout-indent-newlines body layout)
+                          'face 'shadow))
+             (t (elneo-room--layout-indent-newlines
+                 (elneo-room--linkify-string body) layout))))))
 
-(defun elneo-room--insert-status-marks (msg line-beg)
-  "Insert message plist MSG's status riders at point.
-The block starts at LINE-BEG.  The per-message marks ride after the
-body in this order: the trust mark, (edited), [pinned], the ⏱/✗
-send lifecycle; then the whole-block property, the thread tint and
-the read-dim/✓✓ pass take the block's span.  The trailing newline is
-the caller's."
+(defun elneo-room--insert-status-riders (msg)
+  "Insert MSG's trust, edited, pinned and send-lifecycle riders at point."
   ;; Trust mark (encrypted rooms only, off by default): rides after
   ;; the body with the other per-message markers — the block span
   ;; and read-dim cover it, and re-renders keep it.
@@ -2550,106 +2920,500 @@ the caller's."
     (insert (propertize " ⏱" 'face 'elneo-room-pending)))
   (when (plist-get msg :send-failed)
     (insert (propertize " ✗ (R retry · K remove)"
-                        'face 'elneo-room-send-failed)))
-  ;; Whole-block marker: event id and ts ride on the block's LAST
-  ;; line only, so `elneo-room--replace-message' cannot see where a
-  ;; multi-line body (hard newlines in a plain body, a rich body, a
-  ;; reply) starts.  This property covers the block from its first
-  ;; line and is what the walk up to the block's top keys on.
-  (put-text-property line-beg (point) 'elneo-room-msg-block
-                     (plist-get msg :event-id))
-  ;; Thread reply tint (MSC3440): the whole block takes the thread
-  ;; face under its own styling — and, with `elneo-room-thread-colors'
-  ;; on, the thread's own faint hue.  This runs BEFORE the read-dim
-  ;; pass below, so a read block keeps the dim instead of trading
-  ;; it for the tint.
-  (when (and (plist-get msg :thread-root)
-             (memq elneo-room-thread-marks '(tint both)))
-    (elneo-room--tint-thread
-     line-beg (point)
-     (when elneo-room-thread-colors
-       (elneo-room--thread-tint-face (plist-get msg :thread-root)))))
-  ;; Other members' read receipts (`elneo-room--apply-read-marks'
-  ;; recomputes the flags in the seen plist): `dim'/`both' styles dim
-  ;; the whole read block; `check'/`both' put ✓✓ on the newest read
-  ;; own message.  Dimming first, so the check itself is only the
-  ;; read face, not dimmed on top of itself.
-  (when (plist-get msg :read-by)
-    (elneo-room--dim-faces line-beg (point)))
+                        'face 'elneo-room-send-failed))))
+
+(defun elneo-room--insert-read-check (msg)
+  "Insert MSG's ✓✓ read-check mark at point when flagged."
   (when (plist-get msg :read-check)
     (insert (propertize " ✓✓" 'face 'elneo-room-read))))
 
-(defun elneo-room--insert-message (msg)
-  "Insert message plist MSG at point.
-A reply renders as two lines: the sender's time and name, with the
-quoted parent continuing on the same line after the name, and the
-reply body below it, indented to the body column.  A picture renders
-the same way: an inline thumbnail makes its line box as tall as the
-image, and Emacs draws line text on the baseline, which strands the
-name at the bottom of a tall picture — on its own indented line the
-image sits below the name line instead.  A thumbnailed video
-(`elneo-room--video-preview-p') gets the same treatment, its preview
-being an image; the video tag follows the preview, one line down.
-The body renders through `elneo-room--insert-body', the per-message
-markers through `elneo-room--insert-status-marks'; only the body
-line carries the event id and ts, laid by the caller per the
-property layout in `elneo-room--append-messages'."
-  (let* ((line-beg (point))
-         (ts (plist-get msg :ts))
-         (sender (elneo-room--sender-name msg))
-         (own (plist-get msg :is-own))
-         (reply-to (plist-get msg :reply-to))
-         (msgtype (plist-get msg :msgtype))
-         ;; Protocol-4 member events render as one subdued system
-         ;; line: no sender column, no reply/media machinery.
-         (member-line (string= msgtype "m.member"))
-         (inhibit-read-only t))
-    (when elneo-room-avatars
-      (insert (elneo-room--avatar-cell msg)))
-    (insert (propertize (format "%s " (elneo-room--format-ts ts))
-                        'face 'elneo-room-time))
-    ;; Thread reply glyph (MSC3440), between the time and the sender
-    ;; column: marks the line's thread membership without nudging the
-    ;; column grid (the glyph eats its own width inside the gap).
-    (when (and (plist-get msg :thread-root)
-               (memq elneo-room-thread-marks '(glyph both)))
-      (insert (propertize (concat elneo-room-thread-glyph " ")
-                          'face (elneo-room--thread-face
-                                 (plist-get msg :thread-root))
-                          'elneo-room-thread-root (plist-get msg :thread-root))))
-    ;; Own names keep the italic own-sender face but also carry the
-    ;; sender color, same as everyone else's.
-    (unless member-line
-      (let* ((sface (elneo-room--sender-face (plist-get msg :sender)))
-             (face (if own (list sface 'elneo-room-own-sender) sface)))
-        (insert (propertize
-                 (if (string= msgtype "m.emote")
-                     (format "* %s " sender)
+(defun elneo-room--apply-block-marks (msg beg end)
+  "Apply MSG's thread tint and read dim to BEG..END.
+The thread tint runs first so a read block keeps the dim instead of
+trading it for the tint; the caller adds ✓✓ after this span."
+  (when (and (plist-get msg :thread-root)
+             (memq elneo-room-thread-marks '(tint both)))
+    (elneo-room--tint-thread
+     beg end
+     (when elneo-room-thread-colors
+       (elneo-room--thread-tint-face (plist-get msg :thread-root)))))
+  (when (plist-get msg :read-by)
+    (elneo-room--dim-faces beg end)))
+
+;;; Message format engine (internal)
+
+(defconst elneo-room--format-tokens
+  '((?a . elneo-room--format-emit-avatar)
+    (?t . elneo-room--format-emit-time)
+    (?n . elneo-room--format-emit-sender)
+    (?N . elneo-room--format-emit-sender)
+    (?h . elneo-room--format-emit-thread-glyph)
+    (?q . elneo-room--format-emit-quote)
+    (?b . elneo-room--format-emit-body)
+    (?s . elneo-room--format-emit-status)
+    (?c . elneo-room--format-emit-check)
+    (?p . elneo-room--format-emit-poll)
+    (?r . elneo-room--format-emit-reactions))
+  "Message format token characters and their emitter functions.")
+
+(define-error 'elneo-room--format-error "Invalid message format")
+
+(defun elneo-room--format-fail (control &rest args)
+  "Signal `elneo-room--format-error' with CONTROL formatted from ARGS."
+  (signal 'elneo-room--format-error
+          (list (apply #'format-message control args))))
+
+(defun elneo-room--compile-format (format)
+  "Compile FORMAT into literal and token nodes.
+A literal node is (:type literal :text STRING); a token node is
+(:type token :name CHAR :raw BOOL).  A leading `-' sets :raw and is
+only valid on `%n' (raw sender name) and `%t' (timestamp without its
+trailing space).  Signals `elneo-room--format-error' for a
+non-string, unknown or repeated token, unsupported modifier,
+dangling percent or modifier, or missing body token."
+  (unless (stringp format)
+    (elneo-room--format-fail "Format must be a string"))
+  (let ((i 0)
+        (len (length format))
+        (literal nil)
+        (nodes nil)
+        (seen nil)
+        (has-body nil))
+    (cl-labels ((flush ()
+                  (when literal
+                    (push (list :type 'literal
+                                :text (apply #'string (nreverse literal)))
+                          nodes)
+                    (setq literal nil))))
+      (while (< i len)
+        (let ((ch (aref format i)))
+          (if (not (eq ch ?%))
+              (progn
+                (push ch literal)
+                (setq i (1+ i)))
+            (setq i (1+ i))
+            (when (= i len)
+              (elneo-room--format-fail "Dangling percent at end of format"))
+            (let ((ch (aref format i)))
+              (if (eq ch ?%)
+                  (progn
+                    (push ?% literal)
+                    (setq i (1+ i)))
+                (let ((raw nil))
+                  (when (eq ch ?-)
+                    (setq raw t)
+                    (setq i (1+ i))
+                    (when (= i len)
+                      (elneo-room--format-fail
+                       "Dangling modifier at end of format")))
+                  (let* ((name (aref format i))
+                         (key (if (eq name ?N) ?n name))
+                         (entry (assq name elneo-room--format-tokens))
+                         (token (concat "%" (if raw "-" "") (string name))))
+                    (unless entry
+                      (elneo-room--format-fail
+                       "Unknown format token %s" token))
+                    (when (and raw (not (memq name '(?n ?t))))
+                      (elneo-room--format-fail
+                       "Modifier not allowed on token %s" token))
+                    (when (memq key seen)
+                      (elneo-room--format-fail
+                       "Duplicate format token %s" token))
+                    (push key seen)
+                    (when (eq name ?b)
+                      (setq has-body t))
+                    (flush)
+                    (push (list :type 'token :name name :raw raw)
+                          nodes)
+                    (setq i (1+ i)))))))))
+      (flush)
+      (unless has-body
+        (elneo-room--format-fail
+         "Format is missing the required body token"))
+      (nreverse nodes))))
+
+(defun elneo-room--insert-avatar (msg)
+  "Insert MSG's avatar cell when avatars are on."
+  (when elneo-room-avatars
+    (insert (elneo-room--avatar-cell msg))))
+
+(defun elneo-room--insert-time (msg &optional raw)
+  "Insert MSG's timestamp, plus one space unless RAW."
+  (insert (propertize (let ((ts (elneo-room--format-ts (plist-get msg :ts))))
+                        (if raw ts (format "%s " ts)))
+                      'face 'elneo-room-time)))
+
+(defun elneo-room--insert-thread-glyph (msg)
+  "Insert MSG's thread-root glyph and trailing space when enabled."
+  (when (and (plist-get msg :thread-root)
+             (memq elneo-room-thread-marks '(glyph both)))
+    (insert (propertize (concat elneo-room-thread-glyph " ")
+                        'face (elneo-room--thread-face
+                               (plist-get msg :thread-root))
+                        'elneo-room-thread-root (plist-get msg :thread-root)))))
+
+(defun elneo-room--insert-sender (msg &optional raw compact)
+  "Insert MSG's sender name, or nothing on member lines.
+RAW suppresses padding and truncation for text senders.  COMPACT
+truncates to `elneo-room-sender-width' without padding.  Otherwise
+the name fills that width.  Text senders get one trailing space;
+emote names keep their leading \"* \" and are never padded."
+  (unless (string= (plist-get msg :msgtype) "m.member")
+    (let* ((sender (elneo-room--sender-name msg))
+           (sface (elneo-room--sender-face (plist-get msg :sender)))
+           (face (if (plist-get msg :is-own)
+                     (list sface 'elneo-room-own-sender)
+                   sface)))
+      (insert (propertize
+               (if (string= (plist-get msg :msgtype) "m.emote")
+                   (if raw
+                       (format "* %s" sender)
+                     (format "* %s " sender))
+                 (cond
+                  (raw sender)
+                  (compact
+                   (concat (truncate-string-to-width
+                            sender elneo-room-sender-width nil nil "…")
+                           " "))
+                  (t
                    (concat (elneo-room--pad-to-width
                             (truncate-string-to-width
                              sender elneo-room-sender-width nil nil "…")
                             elneo-room-sender-width)
-                           " "))
-                 'face face))))
-    (when (or reply-to
-              (elneo-room--picture-p msgtype)
-              (elneo-room--video-preview-p msgtype (plist-get msg :media)))
-      ;; Replies, pictures and thumbnailed videos render their content
-      ;; on a second line,
-      ;; indented to the body column (see the docstring).  The first
-      ;; line carries `elneo-room-name-line' so
-      ;; `elneo-room--replace-message' knows the re-rendered block
-      ;; starts there.
-      (when reply-to
-        ;; The quote continues on this line, right after the name; the
-        ;; reply body goes under it, indented to the body column.
-        (elneo-room--insert-quote reply-to))
-      (put-text-property line-beg (point) 'elneo-room-name-line t)
-      (insert "\n")
-      (insert (make-string (elneo-room--body-column) ?\s)))
-    (elneo-room--insert-body msg)
-    (elneo-room--insert-status-marks msg line-beg)
+                           " "))))
+               'face face)))))
+
+(defun elneo-room--format-emit-avatar (_node msg _context)
+  "Emit the avatar token for MSG."
+  (elneo-room--insert-avatar msg))
+
+(defun elneo-room--format-emit-time (node msg _context)
+  "Emit the timestamp token for MSG, honoring NODE's raw flag."
+  (elneo-room--insert-time msg (plist-get node :raw)))
+
+(defun elneo-room--format-emit-sender (node msg _context)
+  "Emit the sender token for MSG, honoring NODE's raw/compact form."
+  (elneo-room--insert-sender msg (plist-get node :raw)
+                             (eq (plist-get node :name) ?N)))
+
+(defun elneo-room--format-emit-thread-glyph (_node msg _context)
+  "Emit the thread glyph token for MSG."
+  (elneo-room--insert-thread-glyph msg))
+
+(defun elneo-room--format-emit-quote (_node msg context)
+  "Emit MSG's reply quote using CONTEXT's layout."
+  (when-let* ((reply-to (plist-get msg :reply-to)))
+    (elneo-room--insert-quote reply-to (plist-get context :layout))))
+
+(defun elneo-room--format-emit-body (_node msg context)
+  "Emit MSG's body using CONTEXT's layout."
+  (elneo-room--insert-body msg (plist-get context :layout)))
+
+(defun elneo-room--format-emit-status (_node msg _context)
+  "Emit MSG's status riders."
+  (elneo-room--insert-status-riders msg))
+
+(defun elneo-room--format-emit-check (_node msg _context)
+  "Emit MSG's read checkmark."
+  (elneo-room--insert-read-check msg))
+
+(defun elneo-room--format-emit-poll (_node msg context)
+  "Emit MSG's poll rows using CONTEXT's layout."
+  (when-let* ((poll (plist-get msg :poll)))
+    (elneo-room--insert-poll-block
+     (plist-get msg :event-id) (plist-get msg :ts) poll
+     (plist-get context :layout))))
+
+(defun elneo-room--format-emit-reactions (_node msg context)
+  "Emit MSG's reaction rows using CONTEXT's layout.
+CONTEXT's :reactions overrides MSG's :reactions when the key is
+present, including an explicit nil."
+  (let ((entries (elneo-room--format-reaction-entries msg context)))
+    (when entries
+      (elneo-room--insert-reaction-line
+       (plist-get msg :event-id) (plist-get msg :ts) entries
+       (plist-get context :layout)))))
+
+(defun elneo-room--format-emit-token (node msg &optional context)
+  "Insert format token NODE for MSG at point.
+CONTEXT is a plist carrying :layout and :reactions for emitters that
+need them."
+  (let ((entry (assq (plist-get node :name)
+                     elneo-room--format-tokens)))
+    (unless entry
+      (elneo-room--format-fail "Unknown format token %%%c"
+                               (plist-get node :name)))
+    (funcall (cdr entry) node msg context)))
+
+(defconst elneo-room--format-classic "%a%t%h%n%q%b%s%c\n%p%r"
+  "Format string reproducing the classic single-line message layout.")
+
+(defconst elneo-room--format-classic-nodes
+  (elneo-room--compile-format elneo-room--format-classic)
+  "Compiled nodes for `elneo-room--format-classic'.")
+
+;;; Message layout styles
+
+(defcustom elneo-room-message-styles
+  `((classic . (:format ,elneo-room--format-classic))
+    (compact . (:format "%a%t%h%N%q%b%s%c\n%p%r"))
+    (irc . (:format "[%-t] %h%N%q%b%s%c\n%p%r"))
+    (stacked . (:format "%a%t%h%-n\n%q%b%s%c%p%r"))
+    (clbuttic . (:format "%a%t%h%-n %q%b%s%c\n%p%r")))
+  "Alist of predefined room message layout styles.
+Each entry maps a style symbol to a spec plist with a `:format'
+string.  Format tokens:
+  %a  avatar cell             %t  HH:MM timestamp
+  %n  padded sender name      %-n raw sender name
+  %N  truncated, unpadded sender name
+  %h  thread-root glyph       %q  reply quote
+  %b  body (required once)    %s  status riders
+  %c  read checkmarks         %p  poll rows
+  %r  reaction rows
+A leading `-' drops sender padding/truncation on `%n' and the
+trailing space on `%t'.  Literal text, newlines and %% pass through.
+Unknown, repeated or missing tokens make a format invalid.
+
+`classic' is the single-line desktop layout; `compact' keeps it
+without sender padding; `irc' puts bracketed time and an unpadded
+sender before the body; `stacked' puts the header above a full-width
+body; `clbuttic' is `classic' with a raw sender.  To add a named
+style:
+  (setq elneo-room-message-styles
+        (cons \\='(tiny . (:format \"%-n: %b\"))
+              elneo-room-message-styles))"
+  :group 'elneo-room
+  :type '(alist :key-type symbol
+                :value-type (plist :key-type symbol
+                                   :value-type sexp)))
+
+(defcustom elneo-room-message-style 'auto
+  "Room message layout style.
+`auto' resolves to `stacked' on Android and `classic' elsewhere.  A
+symbol names an entry in `elneo-room-message-styles'; a plist is a
+custom style spec of the same shape as an entry, e.g.
+  (setq elneo-room-message-style \\='(:format \"%-n\n%q%b%s%c%p%r\"))
+An unknown symbol, malformed spec or invalid format warns once and
+falls back to `classic'."
+  :group 'elneo-room
+  :type '(choice (const :tag "Automatic" auto)
+                 (symbol :tag "Predefined style")
+                 (plist :tag "Custom style" :key-type symbol
+                        :value-type sexp)))
+
+(defvar elneo-room--format-cache
+  (let ((cache (make-hash-table :test 'equal)))
+    (puthash elneo-room--format-classic
+             (cons elneo-room--format-classic-nodes nil)
+             cache)
+    cache)
+  "Compiled format results by format string: (NODES . ERROR).")
+
+(defvar elneo-room--style-warned (make-hash-table :test 'equal)
+  "Invalid message styles already warned about.")
+
+(defun elneo-room--message-style-spec (style)
+  "Style spec plist for STYLE, or nil when STYLE is invalid.
+A symbol names an entry in `elneo-room-message-styles'; `auto'
+resolves to `stacked' on Android and `classic' elsewhere.  A custom
+style is a spec plist."
+  (cond
+   ((eq style 'auto)
+    (let ((default (if (featurep 'android) 'stacked 'classic)))
+      (or (cdr (assq default elneo-room-message-styles))
+          (cdr (assq 'classic elneo-room-message-styles))
+          (list :format elneo-room--format-classic))))
+   ((symbolp style)
+    (cdr (assq style elneo-room-message-styles)))
+   ((and (consp style) (proper-list-p style))
+    style)
+   (t nil)))
+
+(defun elneo-room--cached-format (format)
+  "Return (NODES . ERROR) for FORMAT, compiling it at most once.
+NODES is non-nil when FORMAT is valid; ERROR is a message otherwise."
+  (let ((cached (gethash format elneo-room--format-cache 'missing)))
+    (if (not (eq cached 'missing))
+        cached
+      (condition-case err
+          (let ((nodes (elneo-room--compile-format format)))
+            (puthash format (cons nodes nil) elneo-room--format-cache)
+            (cons nodes nil))
+        (elneo-room--format-error
+         (let ((error (error-message-string err)))
+           (puthash format (cons nil error) elneo-room--format-cache)
+           (cons nil error)))))))
+
+(defun elneo-room--warn-invalid-style (style spec reason)
+  "Warn once that STYLE/SPEC is invalid and classic is used instead."
+  (let ((key (list style spec)))
+    (unless (gethash key elneo-room--style-warned)
+      (puthash key t elneo-room--style-warned)
+      (display-warning
+       'elneo-room
+       (format "Invalid message style %S: %s; falling back to classic"
+               (or spec style) reason)
+       :warning))))
+
+(defun elneo-room--message-format-nodes ()
+  "Compiled nodes for `elneo-room-message-style', or classic on error.
+An invalid style warns once and falls back to `classic'."
+  (let* ((style elneo-room-message-style)
+         (spec (elneo-room--message-style-spec style))
+         (format (and spec (plist-get spec :format))))
+    (cond
+     ((not (stringp format))
+      (elneo-room--warn-invalid-style
+       style spec
+       (if spec "style spec needs a string :format"
+         "style is not a known symbol or spec plist"))
+      elneo-room--format-classic-nodes)
+     (t
+      (let* ((result (elneo-room--cached-format format))
+             (nodes (car result)))
+        (if nodes
+            nodes
+          (elneo-room--warn-invalid-style style spec (cdr result))
+          elneo-room--format-classic-nodes))))))
+
+(defun elneo-room--format-line-content-p ()
+  "Non-nil when point has non-whitespace content before it on its line."
+  (let ((pos (point)))
+    (save-excursion
+      (goto-char (line-beginning-position))
+      (skip-chars-forward " \t" pos)
+      (< (point) pos))))
+
+(defun elneo-room--format-start-row ()
+  "Start a fresh line before a block row unless point is at line start."
+  (unless (bolp)
     (insert "\n")))
+
+(defun elneo-room--format-context-layout (context layout)
+  "Return CONTEXT with its :layout replaced by LAYOUT."
+  (let ((copy (copy-sequence context)))
+    (plist-put copy :layout layout)))
+
+(defun elneo-room--format-reaction-entries (msg context)
+  "Reaction entries to render for MSG under CONTEXT.
+CONTEXT's :reactions wins when the key is present, including nil."
+  (if (plist-member context :reactions)
+      (plist-get context :reactions)
+    (plist-get msg :reactions)))
+
+(defun elneo-room--format-poll-emits-p (msg)
+  "Non-nil when MSG's poll renders at least one row."
+  (let ((poll (plist-get msg :poll)))
+    (and poll
+         (or (plist-get poll :options)
+             (plist-get poll :ended)))))
+
+(defun elneo-room--format-block-body-break
+    (msg block-beg layout quote-p)
+  "Break to the body line before MSG's body when its shape needs it.
+BLOCK-BEG starts the block and LAYOUT supplies the body indent.
+QUOTE-P is non-nil once MSG's reply quote was emitted, even on an
+earlier line.  A line holding only indentation needs no break."
+  (let ((msgtype (plist-get msg :msgtype)))
+    (when (and (elneo-room--format-line-content-p)
+               (or quote-p
+                   (elneo-room--picture-p msgtype)
+                   (elneo-room--video-preview-p
+                    msgtype (plist-get msg :media))))
+      (put-text-property block-beg (point) 'elneo-room-name-line t)
+      (insert "\n")
+      (insert (elneo-room--layout-indent layout)))))
+
+(defun elneo-room--render-format (nodes msg context)
+  "Render compiled format NODES for MSG at point.
+CONTEXT is a plist carrying :layout (the available width and default
+geometry), optional :reactions, and any other emitter data.  The body
+token fixes the block layout from its output column: hard newlines,
+wrap-prefix, rich width and block rows use it.  Return the position
+just after the rendered body, before status riders, for the read
+anchor."
+  (let* ((base-layout (or (plist-get context :layout)
+                          (elneo-room--layout-classic)))
+         (available (elneo-room--layout-available base-layout))
+         (block-beg (point))
+         (body-anchor nil)
+         (body-layout nil)
+         (quote-col nil)
+         (quote-emitted nil)
+         (marked nil)
+         (check-seen nil)
+         (inhibit-read-only t))
+    (dolist (node nodes)
+      (if (eq (plist-get node :type) 'literal)
+          (let ((text (plist-get node :text)))
+            (insert text)
+            (when (string-search "\n" text)
+              ;; Body column starts fresh; a reply quote still forces
+              ;; the block-body break below any line content.
+              (setq quote-col nil)))
+        (let* ((name (plist-get node :name))
+               (token-context context))
+          (when (eq name ?q)
+            (when (plist-get msg :reply-to)
+              (let ((col (current-column)))
+                (setq quote-col col
+                      quote-emitted t
+                      token-context
+                      (elneo-room--format-context-layout
+                       context
+                       (elneo-room--make-layout col available))))))
+          (when (eq name ?b)
+            (let* ((col (or quote-col (current-column)))
+                   (layout (elneo-room--make-layout col available)))
+              (setq body-layout layout)
+              (elneo-room--format-block-body-break
+               msg block-beg layout quote-emitted)
+              (setq token-context
+                    (elneo-room--format-context-layout context layout))))
+          (when (eq name ?p)
+            (when (elneo-room--format-poll-emits-p msg)
+              (elneo-room--format-start-row)
+              (setq token-context
+                    (elneo-room--format-context-layout
+                     context (or body-layout base-layout)))))
+          (when (eq name ?r)
+            (when (elneo-room--format-reaction-entries msg context)
+              (elneo-room--format-start-row)
+              (setq token-context
+                    (elneo-room--format-context-layout
+                     context (or body-layout base-layout)))))
+          (when (eq name ?c)
+            (setq check-seen t)
+            (unless marked
+              (elneo-room--apply-block-marks msg block-beg (point))
+              (setq marked t)))
+          (elneo-room--format-emit-token node msg token-context)
+          (when (eq name ?b)
+            (setq body-anchor (point))))))
+    (unless check-seen
+      (elneo-room--apply-block-marks msg block-beg (point)))
+    (unless (bolp)
+      (insert "\n"))
+    (when body-layout
+      (elneo-room--stamp-layout block-beg (point) body-layout))
+    body-anchor))
+
+(defun elneo-room--insert-message (msg &optional layout)
+  "Insert message plist MSG at point.
+LAYOUT supplies the available width and fallback geometry; the
+rendered body's output column fixes the block layout.  The classic
+format gives a reply two lines (prefix and quote, then the indented
+body), and puts picture/thumbnail previews below the name line: an
+inline thumbnail makes its line box as tall as the image, and Emacs
+draws line text on the baseline, stranding the name at the bottom.
+The body and surrounding elements render through the active style
+(`elneo-room-message-style`) via the format engine; only the body
+line carries the event id and ts, laid by the caller per the property
+layout in `elneo-room--append-messages'.  Returns the position just
+after the rendered body, for the read anchor."
+  (elneo-room--render-format
+   (elneo-room--message-format-nodes) msg
+   (list :layout layout)))
 
 (defun elneo-room--dim-faces (beg end)
   "Add `elneo-room-read' to every face between BEG and END.
@@ -2700,57 +3464,122 @@ inhibit binding."
                   (delq nil (list 'elneo-room-thread extra))))))
         (setq pos next)))))
 
-(defun elneo-room--stamp-message-block (event-id ts msg reactions block-beg)
+(defun elneo-room--stamp-message-block
+    (event-id ts msg block-beg body-anchor)
   "Stamp the just-inserted message block with its layout properties.
-Point must sit exactly where `elneo-room--insert-message' left it
-— after the block's trailing newline — so the stamps and the poll
-and reaction lines land on the body line and under it.  EVENT-ID
-and TS key the block for the property walkers; MSG contributes
-:thread-root and :poll; REACTIONS is the resolved reaction value
-to lay out, or nil (the line is then skipped — append reads it
-from the wire entry, replace from the seen hash).  BLOCK-BEG is
-the start of the re-inserted block, for the wrap-prefix.  The
-property layout itself is the contract documented in
-`elneo-room--append-messages'; this hoist is what keeps the
-append and replace sites in lock-step."
-  ;; The buffer's text-property layout — the authoritative comment
-  ;; lives in `elneo-room--append-messages'.  A block's last line
-  ;; (for a reply, the indented body line) carries the event id over
-  ;; the line and the ts over the line plus its trailing newline.
-  (put-text-property (line-beginning-position 0) (line-end-position 0)
-                     'elneo-room-event-id event-id)
-  ;; A thread reply's membership rides the same span —
-  ;; `elneo-room-open-thread' reads it straight off the property
-  ;; when the seen table has no entry (a loaded older page, say).
-  (when (plist-get msg :thread-root)
-    (put-text-property (line-beginning-position 0)
-                       (line-end-position 0)
-                       'elneo-room-thread-root
-                       (plist-get msg :thread-root)))
-  (put-text-property (line-beginning-position 0)
-                     (min (point-max) (1+ (line-end-position 0)))
-                     'elneo-room-ts ts)
-  ;; The reaction line goes below the message line and must be
-  ;; inserted only after the props above are laid: an insert before
-  ;; would shift point and the line would carry (or steal) the
-  ;; whole-line properties.  The poll block sits between the two —
-  ;; under the body, above the reaction line.
-  (when (plist-get msg :poll)
-    (elneo-room--insert-poll-block event-id ts (plist-get msg :poll)))
-  (when reactions
-    (elneo-room--insert-reaction-line event-id ts reactions))
-  ;; Soft-wrapped continuation lines indent to the body column —
-  ;; same column as the hard newlines and the reaction line.  Covers
-  ;; the whole block from its first line, but not the day separator
-  ;; above (dates stay at column 0) nor the draft area below
-  ;; (full-width input strip).
-  (put-text-property block-beg (point)
-                     'wrap-prefix (elneo-room--wrap-prefix)))
+Point must sit at the end of the rendered block, after any poll and
+reaction rows.  EVENT-ID and TS key the block for the property
+walkers; MSG contributes :thread-root.  BLOCK-BEG is the start of
+the re-inserted block; BODY-ANCHOR is the position just after the
+rendered body, marked for read tracking and used to find the
+message's line.  The renderer has already stamped the block layout
+and wrap-prefix.  The property layout itself is the contract
+documented in `elneo-room--append-messages'; this hoist is what
+keeps the append and replace sites in lock-step."
+  (let* ((line-beg (if body-anchor
+                       (save-excursion
+                         (goto-char body-anchor)
+                         (line-beginning-position))
+                     (line-beginning-position 0)))
+         (line-end (if body-anchor
+                       (save-excursion
+                         (goto-char body-anchor)
+                         (line-end-position))
+                     (line-end-position 0))))
+    ;; The buffer's text-property layout — the authoritative comment
+    ;; lives in `elneo-room--append-messages'.  A block's last message
+    ;; line (for a reply, the indented body line) carries the event id
+    ;; over the line and the ts over the line plus its trailing
+    ;; newline.
+    (put-text-property line-beg line-end
+                       'elneo-room-event-id event-id)
+    ;; A thread reply's membership rides the same span —
+    ;; `elneo-room-open-thread' reads it straight off the property
+    ;; when the seen table has no entry (a loaded older page, say).
+    (when (plist-get msg :thread-root)
+      (put-text-property line-beg line-end
+                         'elneo-room-thread-root
+                         (plist-get msg :thread-root)))
+    (put-text-property line-beg
+                       (min (point-max) (1+ line-end))
+                       'elneo-room-ts ts)
+    ;; The whole block carries its event id as block membership; the
+    ;; trailing newline and any poll/reaction rows are included.
+    (elneo-room--stamp-msg-block block-beg (point) event-id)
+    (when body-anchor
+      (elneo-room--stamp-body-anchor body-anchor event-id))))
+
+(defun elneo-room--stamp-body-anchor (pos event-id)
+  "Mark POS as EVENT-ID's body anchor for read tracking.
+POS is the first character after the rendered body, so a cursor
+past it has read the message even while status, poll or reaction
+rows still follow."
+  (when (and pos (< pos (point-max)))
+    (put-text-property pos (1+ pos)
+                       'elneo-room-body-anchor event-id)))
+
+(defun elneo-room--stamp-msg-block (beg end event-id)
+  "Mark BEG..END as the rendered read-only block of EVENT-ID."
+  (put-text-property beg end 'elneo-room-msg-block event-id)
+  (put-text-property beg end 'read-only t))
+
+(defun elneo-room--find-property-value (prop value)
+  "First position whose PROP equals VALUE, or nil.
+Unlike `text-property-any' this compares with `equal', which is what
+string event ids need."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((limit (point-max)))
+      (catch 'found
+        (while (< (point) limit)
+          (when (equal (get-text-property (point) prop) value)
+            (throw 'found (point)))
+          (let ((next (next-single-property-change
+                       (point) prop nil limit)))
+            (if (or (null next) (>= next limit))
+                (throw 'found nil)
+              (goto-char next))))))))
+
+(defun elneo-room--property-run-end (pos prop value)
+  "End of the contiguous PROP=VALUE run starting at POS.
+Like `next-single-property-change', but merges adjacent runs whose
+values are `equal' rather than `eq' — string event ids need it."
+  (let ((limit (point-max)))
+    (while (and (< pos limit)
+                (equal (get-text-property pos prop) value))
+      (setq pos (or (next-single-property-change pos prop nil limit)
+                    limit)))
+    pos))
+
+(defun elneo-room--find-msg-block (event-id)
+  "First position whose `elneo-room-msg-block' equals EVENT-ID, or nil."
+  (when event-id
+    (elneo-room--find-property-value 'elneo-room-msg-block event-id)))
+
+(defun elneo-room--msg-block-bounds (event-id)
+  "Cons (BEG . END) of EVENT-ID's contiguous block membership, or nil."
+  (when-let* ((beg (elneo-room--find-msg-block event-id)))
+    (cons beg (elneo-room--property-run-end
+               beg 'elneo-room-msg-block event-id))))
+
+(defun elneo-room--find-body-anchor (event-id)
+  "Position of EVENT-ID's body anchor, or nil.
+The anchor is the first character after the rendered body."
+  (when event-id
+    (elneo-room--find-property-value 'elneo-room-body-anchor event-id)))
+
+(defun elneo-room--find-body-line (event-id)
+  "Start of the line carrying EVENT-ID's body anchor, or nil."
+  (when-let* ((pos (elneo-room--find-body-anchor event-id)))
+    (save-excursion
+      (goto-char pos)
+      (line-beginning-position))))
 
 (defun elneo-room--append-messages (messages)
   "Insert the message plists MESSAGES (oldest->newest) at point.
 The caller positions point first."
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (layout (elneo-room--layout-classic)))
     (dolist (msg messages)
       (let ((event-id (plist-get msg :event-id))
             (ts (plist-get msg :ts)))
@@ -2781,27 +3610,25 @@ The caller positions point first."
                        (not (equal (elneo-room--day prev)
                                    (elneo-room--day ts))))
               (elneo-room--insert-day-separator ts)))
-          (let ((block-beg (point)))
-            (elneo-room--insert-message msg)
+          (let ((block-beg (point))
+                (body-anchor (elneo-room--insert-message msg layout)))
             ;; The buffer's text-property layout — the authoritative
             ;; comment; the other sites that mention gaps or the
             ;; trailing newline point here.  A block's last line
             ;; (for a reply, the indented body line) carries the
             ;; event id over the line and the ts over the line plus
             ;; its trailing newline (the next block's day-separator
-            ;; check reads the ts exactly there).  Everything above
-            ;; it — for a reply the time/name/quote line — carries
-            ;; neither and reads as a gap to the property walkers
-            ;; (read-marking, unread boundary, view restore), so a
-            ;; cursor there belongs to no message.  The event id is
-            ;; what those walkers and media replacement key on.
-            ;; Stampers laid through the shared hoist above — the
-            ;; property-layout comment here is authoritative.
+            ;; check reads the ts exactly there).  The first
+            ;; character after the body carries
+            ;; `elneo-room-body-anchor' for read tracking.  Block
+            ;; bounds come from `elneo-room-msg-block', stamped over
+            ;; the whole block and its trailing newline.  The block's
+            ;; `elneo-room-layout' travels with it so updates and
+            ;; async callbacks reuse the rendered layout rather than
+            ;; current globals.  Stampers live in the shared helper
+            ;; below.
             (elneo-room--stamp-message-block
-             event-id ts msg
-             (and (hash-table-p elneo-room--reactions)
-                  (plist-get msg :reactions))
-             block-beg)))))))
+             event-id ts msg block-beg body-anchor)))))))
 
 (defun elneo-room--mark-history-readonly ()
   "Give all text before the draft area the `read-only' property.
@@ -2818,6 +3645,12 @@ one then inherits from it)."
                            '(read-only face))))))
 
 ;;; Input area
+
+(defun elneo-room--input-area-p ()
+  "Non-nil when this buffer has a live draft area."
+  (and (markerp elneo-room--input-beg)
+       (eq (marker-buffer elneo-room--input-beg) (current-buffer))
+       (marker-position elneo-room--input-beg)))
 
 (defun elneo-room--input-beg-pos ()
   "Position where the writable draft area starts.
@@ -2868,30 +3701,83 @@ buffer text, so an untouched draft still counts as empty on send."
                        'face 'elneo-room-input-placeholder
                        'cursor t)))))))
 
+(defconst elneo-room--separator-hints-default
+  '((draft . "%s: RET sends · C-j newline · C-c C-a attach · C-c C-d dired")
+    (reply . "%s: RET sends · C-j newline · C-c C-k cancels")
+    (edit  . "%s: RET sends · C-j newline · C-c C-k cancels"))
+  "Separator content in the `default' hint style, keyed by mode.
+`elneo-room--separator-text' fills in %s with the mode label.")
+
+(defconst elneo-room--separator-hints-short
+  '((draft . "C-j newline · C-c C-a attach · C-c C-d dired")
+    (reply . "%s: C-j newline · C-c C-k cancels")
+    (edit  . "editing: C-j newline · C-c C-k cancels"))
+  "Separator content in the `short' hint style, keyed by mode.
+The RET hint goes everywhere — the empty draft's placeholder
+already says RET sends — and the plain draft drops its label,
+which that placeholder also carries.")
+
+(defcustom elneo-room-separator-hints 'default
+  "What the separator line above the draft spells out.
+The line names the mode — \"draft\", \"reply to Ann\", \"editing
+message\" — and its chord hints.  `default' names every chord;
+`short' drops the \"RET sends\" hint, which the empty draft's
+placeholder already shows, to fit a phone-sized frame.
+
+A string replaces the content in every mode; an alist keyed by
+`draft', `reply' and `edit' replaces it per mode, keeping the
+`default' content for modes it does not name.  Both are format
+strings where %s stands for the mode label, e.g.
+\"%s: C-j newline\"."
+  :type '(choice
+          (const :tag "Name every chord" default)
+          (const :tag "Short (no RET hint)" short)
+          (string :tag "Format string for every mode")
+          (alist :tag "Format strings per mode"
+                 :key-type (choice (const draft) (const reply) (const edit))
+                 :value-type (string :tag "Format string")))
+  :group 'elneo-room)
+
+(defun elneo-room--separator-hint-format (mode)
+  "Separator content format string for MODE.
+See `elneo-room-separator-hints'."
+  (pcase elneo-room-separator-hints
+    ('default (alist-get mode elneo-room--separator-hints-default))
+    ('short (alist-get mode elneo-room--separator-hints-short))
+    ((pred stringp) elneo-room-separator-hints)
+    (_ (or (alist-get mode elneo-room-separator-hints)
+           (alist-get mode elneo-room--separator-hints-default)))))
+
 (defun elneo-room--separator-text ()
   "Current separator line text (without the trailing newline)."
-  (cond
-   (elneo-room--reply-to
-    (format "── reply to %s%s: RET sends · C-j newline · C-c C-k cancels ──"
-            ;; Anon mode fakes the name; the reply target's event id
-            ;; resolves the mxid (the fake keyed on it matches the
-            ;; message line), falling back to the name itself.
-            (if elneo-anon-mode
-                (let ((parent (gethash elneo-room--reply-to
-                                       elneo-room--seen)))
-                  (elneo-anon--person (and parent (plist-get parent :sender))
-                                      elneo-room--reply-sender))
-              elneo-room--reply-sender)
-            ;; The send sorts into the target's thread when it names
-            ;; one (the separator is the only place the room view
-            ;; shows it ahead of the send).
-            (let ((parent (gethash elneo-room--reply-to
-                                   elneo-room--seen)))
-              (if (and parent (plist-get parent :thread-root))
-                  " (in thread)" ""))))
-   (elneo-room--edit-to
-    "── editing message: RET sends · C-j newline · C-c C-k cancels ──")
-   (t "── draft: RET sends · C-j newline · C-c C-a attach · C-c C-d dired ──")))
+  (let* ((reply elneo-room--reply-to)
+         (mode (cond (reply 'reply)
+                     (elneo-room--edit-to 'edit)
+                     (t 'draft)))
+         (label
+          (pcase mode
+            ('reply
+             (format "reply to %s%s"
+                     ;; Anon mode fakes the name; the reply target's
+                     ;; event id resolves the mxid (the fake keyed on it
+                     ;; matches the message line), falling back to the
+                     ;; name itself.
+                     (if elneo-anon-mode
+                         (let ((parent (gethash reply elneo-room--seen)))
+                           (elneo-anon--person
+                            (and parent (plist-get parent :sender))
+                            elneo-room--reply-sender))
+                       elneo-room--reply-sender)
+                     ;; The send sorts into the target's thread when it
+                     ;; names one (the separator is the only place the
+                     ;; room view shows it ahead of the send).
+                     (let ((parent (gethash reply elneo-room--seen)))
+                       (if (and parent (plist-get parent :thread-root))
+                           " (in thread)" ""))))
+            ('edit "editing message")
+            (_ "draft"))))
+    (format "── %s ──"
+            (format (elneo-room--separator-hint-format mode) label))))
 
 (defun elneo-room--update-separator ()
   "Rewrite the separator line to match the current reply state."
@@ -2910,6 +3796,24 @@ buffer text, so an untouched draft still counts as empty on send."
                             'face 'elneo-room-input-separator
                             'read-only t)))
       (elneo-room--mark-history-readonly))))
+
+(defun elneo-room--update-separators ()
+  "Rewrite the separator line in every live room buffer."
+  (dolist (buffer (hash-table-values elneo-room--buffers))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (elneo-room--update-separator)))))
+
+(defun elneo-room-cycle-separator-hints ()
+  "Cycle `elneo-room-separator-hints' between `default' and `short'.
+Open room buffers redraw their separator line at once.  A custom
+value set in your init is replaced for this session only."
+  (interactive)
+  (setq elneo-room-separator-hints
+        (if (eq elneo-room-separator-hints 'short) 'default 'short))
+  (elneo-room--update-separators)
+  (message "Matrix: draft hints %s"
+           (if (eq elneo-room-separator-hints 'short) "short" "full")))
 
 (defun elneo-room--reset-input-area (draft)
   "Append the blank line, separator line and writable DRAFT tail.
@@ -2935,6 +3839,11 @@ buffer text, so an untouched draft still counts as empty on send."
   (or (not elneo-room--backfilled)
       (>= (point) (elneo-room--input-beg-pos))))
 
+;; The declaration inside the macro only takes effect once this file
+;; is loaded; the autoloaded copy pins the property at startup so
+;; indenting the buffer earlier does not reflow the defkey forms.
+;;;###autoload
+(put 'elneo-room--defkey 'lisp-indent-function 2)
 (defmacro elneo-room--defkey (name char docstring &rest body)
   "Define NAME, the history-area binding for the bare key CHAR.
 The draft shares the room's keymap, so a bare history key must not
@@ -3325,7 +4234,7 @@ defkey command."
           ;; On the message: the walk names it, even when editing from
           ;; the draft.  Unloaded ids are not on the walk's list
           ;; (`--ordered-event-ids' walks rendered blocks only).
-          (when-let* ((pos (elneo-room--find-event target)))
+          (when-let* ((pos (elneo-room--find-body-line target)))
             (goto-char pos))
           (elneo-room--begin-edit target (gethash target elneo-room--seen)))))))
 
@@ -3575,7 +4484,8 @@ inserts into the current buffer (the settings-view convention)."
     ;; of the room's tables, so the re-render machinery never meets
     ;; the preview.
     (elneo-room--insert-rich-body
-     (list :event-id "draft-preview" :formatted-body html))))
+     (list :event-id "draft-preview" :formatted-body html)
+     (elneo-room--layout-classic))))
 
 (defun elneo-room--gate-offline ()
   "While the room's daemon is down, refuse to send: raise
@@ -3914,6 +4824,28 @@ of nils sends no block."
                 "\\(?:\\`\\|[^[:alnum:]]\\)@room\\(?:[^[:alnum:]]\\|\\'\\)" body)
                t)))
     (list :ids (mapcar #'cdr pairs) :room room :pairs pairs)))
+
+(defun elneo-room--send-formatted (body m formatted)
+  "The formatted body a send carries: FORMATTED pillified, or the
+markup-free draft's mention pills on the escaped draft.
+Anchors are what other clients render as the mention — every
+client sends them beside the plain body, whatever else the draft
+carries — so a draft without markup still pills its mentions.
+Mentions already failed the occurrence filter in M (`:pairs',
+`:room'); a bridged room keeps its plain-only send."
+  (or (and formatted
+           (elneo-room--mention-pill-html formatted
+                                          (plist-get m :pairs)
+                                          (plist-get m :room)))
+      (and (elneo-room--rich-send-p)
+           (or (plist-get m :pairs) (plist-get m :room))
+           ;; HTML collapses raw newlines; the fallback carries no
+           ;; code blocks to skip, so its lines become <br/>.
+           (elneo-room--mention-pill-html
+            (string-replace "\n" "<br/>"
+                            (elneo-room--html-escape
+                             (substring-no-properties body)))
+            (plist-get m :pairs) (plist-get m :room)))))
 
 (defun elneo-room--mention-pill-html (html pairs room)
   "Pillify the surviving mentions in the formatted body HTML.
@@ -4269,13 +5201,9 @@ and a failed ack restores the text to the draft."
       ;; The wire body and the optimistic echo carry plain text only —
       ;; the faces live on in FORMATTED, never in the fallback.
       (setq body (substring-no-properties body))
-      ;; The mention pills ride the formatted body: the matrix.to
-      ;; anchors are what other clients render as the mention; the
-      ;; `m.mentions' block only alerts.  The plain-fallback path
-      ;; stays plain — no formatted body, no pill.
-      (when formatted
-        (setq formatted (elneo-room--mention-pill-html
-                         formatted (plist-get m :pairs) (plist-get m :room))))
+      ;; The formatted body — mentions pill even on a markup-free
+      ;; draft: the anchors are what other clients render.
+      (setq formatted (elneo-room--send-formatted body m formatted))
       ;; The send first: it may signal from a dead daemon
       ;; (`elneo-server--send') and must then leave the reply/edit
       ;; markers (and their separator line) intact and the draft
@@ -4646,13 +5574,14 @@ dismissed (`K') and when the sync echo already rendered the real
 message a provisional was standing in for.  A day separator drawn
 for a removed message goes too, unless a rendered message of the
 same day remains below it."
-  (let ((bounds (elneo-room--block-bounds event-id)))
+  (let ((bounds (elneo-room--msg-block-bounds event-id)))
     (when bounds
       (let ((inhibit-read-only t))
         (save-excursion
           (goto-char (car bounds))
-          (let* ((ts (get-text-property (elneo-room--find-event event-id)
-                                        'elneo-room-ts))
+          (let* ((ts (when-let* ((anchor
+                                  (elneo-room--find-body-anchor event-id)))
+                       (get-text-property anchor 'elneo-room-ts)))
                  (below-ts (save-excursion
                              (goto-char (cdr bounds))
                              (or (get-text-property (point) 'elneo-room-ts)
@@ -5065,7 +5994,7 @@ command), display right where we are per
     ;; handler carries it through the :removed announcement.
     (setf (plist-get room :buffer) buffer)
     (with-current-buffer buffer
-      (if elneo-room--backfilled
+      (if (and elneo-room--backfilled (not elneo-room--refetching))
           (elneo-room--ensure-input-area)
         (elneo-room--backfill 50))
       ;; The member roster for @-mention completion: one store-backed
@@ -5085,37 +6014,54 @@ A failed response on the wire is a bare `@req' ack (`@ok' false,
 through `--on-history''s registry lookup; the closure that issued
 the fetch delivers it to the requesting view
 (`--history-failed').  Successful pages take the registry-routed
-path.  Arity is the pending-callback wire contract, `(profile
-event)': the profile arrives from the dispatcher and agrees with
-the buffer's buffer-local one."
-  (lambda (profile event)
-    (if (alist-get '@ok event nil nil #'equal)
-        (elneo-room--on-history profile event)
+path.  A response from an earlier history generation is dropped: a
+refill or a newer request has taken over the view.  Arity is the
+pending-callback wire contract, `(profile event)': the profile
+arrives from the dispatcher and agrees with the buffer's
+buffer-local one."
+  (let ((generation (buffer-local-value 'elneo-room--history-generation
+                                        buffer)))
+    (lambda (profile event)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (elneo-room--history-failed event))))))
+          (when (eql generation elneo-room--history-generation)
+            (if (alist-get '@ok event nil nil #'equal)
+                (elneo-room--on-history profile event)
+              (elneo-room--history-failed event))))))))
 
 (defun elneo-room--backfill (limit)
   "Fetch the newest LIMIT messages for this room and insert them."
   (let ((buf (current-buffer)))
+    (setq elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (elneo-room-messages elneo-room--profile elneo-room--room-id limit nil
                          (elneo-room--history-callback buf))))
 
+(defun elneo-room--page-replace-p ()
+  "Non-nil when the next history page replaces the rendered page.
+True before the first page and while a refill is in flight."
+  (or (not elneo-room--backfilled)
+      elneo-room--refetching))
+
 ;;; View restore (event-id anchored)
+
+(defun elneo-room--next-message-id (pos limit)
+  "Event id of the first rendered message at or after POS, before LIMIT.
+Only ids in `elneo-room--seen' count; quote lines carry synthetic ids
+that are not messages."
+  (let ((at pos) id)
+    (while (and (< at limit) (not id))
+      (let ((here (get-text-property at 'elneo-room-msg-block)))
+        (if (and here (gethash here elneo-room--seen))
+            (setq id here)
+          (setq at (next-single-property-change
+                    at 'elneo-room-msg-block nil limit)))))
+    id))
 
 (defun elneo-room--first-visible-event-id (window)
   "Event id of the first message at or after WINDOW's start, or nil."
   (when window
-    (let ((limit (point-max)) pos)
-      (catch 'found
-        (setq pos (window-start window))
-        (while (and pos (< pos limit))
-          (let ((id (get-text-property pos 'elneo-room-event-id)))
-            (if id
-                (throw 'found id)
-              (setq pos (next-single-property-change
-                         pos 'elneo-room-event-id nil limit)))))
-        nil))))
+    (elneo-room--next-message-id (window-start window) (point-max))))
 
 (defun elneo-room--end-start (window)
   "Window-start position that puts the buffer end on screen.
@@ -5167,17 +6113,126 @@ end on every live append."
               (setq start (point))
               (set-window-start window start))))))))
 
+(defun elneo-room--place-at (pos)
+  "Where POS is, in terms that survive a re-render, or nil.
+\(draft . OFFSET) in the draft area; otherwise (EVENT-ID . OFFSET)
+from the start of the message block holding POS, or of the next
+block for a position between blocks (OFFSET is then negative)."
+  (let ((input (elneo-room--input-beg-pos)))
+    (if (and (elneo-room--input-area-p) (>= pos input))
+        (cons 'draft (- pos input))
+      (let ((id (elneo-room--next-message-id pos input)))
+        (when-let* ((bounds (and id (elneo-room--block-bounds id))))
+          (cons id (- pos (car bounds))))))))
+
+(defun elneo-room--place-pos (place)
+  "Position of PLACE (see `elneo-room--place-at') now, or nil."
+  (pcase place
+    (`(draft . ,offset)
+     (min (point-max) (+ (elneo-room--input-beg-pos) offset)))
+    (`(,id . ,offset)
+     (when-let* ((bounds (elneo-room--block-bounds id)))
+       (max (point-min) (min (+ (car bounds) offset)
+                             (max (car bounds) (1- (cdr bounds)))))))))
+
+(defun elneo-room--pos-in-view-p (pos window)
+  "Non-nil when POS lies in WINDOW's visible text."
+  (and window
+       (>= pos (window-start window))
+       (< pos (window-end window t))))
+
+(defun elneo-room--reader-places ()
+  "Places of this buffer's point and every window's, or nil.
+nil when the buffer has neither a rendered message nor a draft
+area: there is no reader to keep.  An empty room still has a draft
+area, whose cursor is a reader place like any message's.  The car
+is the buffer's place, the cdr (WINDOW . PLACE) pairs."
+  (when (or (elneo-room--input-area-p)
+            (text-property-not-all (point-min) (point-max)
+                                   'elneo-room-msg-block nil))
+    (cons (elneo-room--place-at (point))
+          (mapcar (lambda (win)
+                    (cons win (elneo-room--place-at (window-point win))))
+                  (get-buffer-window-list nil nil t)))))
+
+(defun elneo-room--restore-reader-places (places &optional anchored-window)
+  "Put point and window points back on PLACES after a re-render.
+A message that is no longer rendered — a refetch keeps only the
+newest page — falls back to the oldest one that is, the nearest to
+where the reader was.  When ANCHORED-WINDOW is non-nil, a saved
+place outside its anchored view is left alone: moving point there
+would scroll the view away from what the reader chose.  Only that
+window is anchored: other windows showing this buffer get their
+point back without a view check, and their window-start follows the
+re-render (pre-existing single-window anchoring)."
+  (when places
+    (let* ((fallback nil)
+           (fallback-done nil)
+           (fallback-pos
+            (lambda ()
+              (unless fallback-done
+                (setq fallback-done t)
+                (when-let* ((oldest (car (elneo-room--ordered-event-ids)))
+                            (bounds (elneo-room--block-bounds oldest)))
+                  (setq fallback (car bounds))))
+              fallback)))
+      (when-let* ((pos (and (car places)
+                            (or (elneo-room--place-pos (car places))
+                                (funcall fallback-pos)))))
+        (when (or (not (eq anchored-window (selected-window)))
+                  (elneo-room--pos-in-view-p pos anchored-window))
+          (goto-char pos)))
+      (pcase-dolist (`(,win . ,place) (cdr places))
+        (when-let* ((pos (and place (window-live-p win)
+                              (eq (window-buffer win) (current-buffer))
+                              (or (elneo-room--place-pos place)
+                                  (funcall fallback-pos)))))
+          (when (or (not (eq win anchored-window))
+                    (elneo-room--pos-in-view-p pos win))
+            (set-window-point win pos)))))))
+
 (defun elneo-room--restore-anchor (event-id window)
   "Reposition WINDOW so the message EVENT-ID sits at the top.
-Falls back to the end of the buffer when EVENT-ID is gone."
-  (let ((pos (elneo-room--find-event event-id)))
+Falls back to the end of the buffer when EVENT-ID is gone.
+Returns WINDOW when it anchored, nil when it fell back."
+  (let ((pos (elneo-room--find-body-line event-id)))
     (if (and window pos)
         (progn
           (set-window-start window pos)
-          (set-window-point window pos))
-      (elneo-room--show-end window))))
+          (set-window-point window pos)
+          window)
+      (elneo-room--show-end window)
+      nil)))
 
 ;;; History responses
+
+(defun elneo-room--schedule-history-retry (refill)
+  "Arm the retry timer for a failed history request.
+REFILL non-nil retries a refill whose old page is still on screen;
+the timer keeps `elneo-room--refetching' set so the answer replaces
+the page.  Dropped if a newer request or a landing page moved the
+generation on; a stopped server clears the refill latch instead of
+leaving the kept page stuck."
+  (let ((buf (current-buffer))
+        (delay (min 30 (* 2 elneo-room--history-retries)))
+        (profile elneo-room--profile)
+        (generation elneo-room--history-generation))
+    (run-with-timer
+     delay nil
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (when (eql generation elneo-room--history-generation)
+             (if (not (elneo-server-live-p profile))
+                 (when (and refill elneo-room--refetching)
+                   (setq elneo-room--refetching nil)
+                   (message "Matrix [%s] history retry stopped: server not running — current page kept"
+                            profile))
+               (when (if refill
+                         (and elneo-room--backfilled
+                              elneo-room--refetching)
+                       (not elneo-room--backfilled))
+                 (elneo-room--backfill 50))))))))))
 
 (defun elneo-room--history-failed (event)
   "A failed history response, delivered by the requesting view's
@@ -5186,42 +6241,46 @@ bare `@req' ack (`@ok' false, `@error') — no room_id — so the
 registry lookup in `--on-history' could never find this buffer.
 A freshly (re)started daemon may reject history until its first
 sync has seeded the rooms; retry a few times while the buffer is
-still unfilled, so opening a room right after
-`elneo-server-start' still loads it.  An unfilled buffer shows the
-failure as a notice instead of just staying empty."
+still unfilled (or a refill is still in flight), so opening a room
+right after `elneo-server-start' still loads it.  An unfilled buffer
+shows the failure as a notice instead of just staying empty."
   (elneo--debug-log "Matrix [%s] history: %s" elneo-room--profile
                     (elneo-server--error-string event))
+  ;; A jump the failing page served ends here.
   (setq elneo-room--loading-older nil)
-  (if elneo-room--backfilled
-      ;; The page in flight was an older page; live content is on
-      ;; display, so only the echo area mentions the failure.  A jump
-      ;; it was searching for ends here, or the next page loaded for
-      ;; any reason would resume it.
-      (progn
-        (elneo-room--jump-stop)
-        (message "Matrix [%s] history page failed: %s" elneo-room--profile
-                 (elneo-server--error-string event)))
+  (elneo-room--jump-stop)
+  (cond
+   ((and elneo-room--refetching elneo-room--backfilled)
+    ;; A refill failed: keep the old page on screen, as its docstring
+    ;; promises, and retry until the retry budget runs out.
+    (if (< elneo-room--history-retries elneo-room-history-retries-max)
+        (progn
+          (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+          (elneo-room--schedule-history-retry t)
+          (message "Matrix [%s] history refetch failed: %s — retrying"
+                   elneo-room--profile (elneo-server--error-string event)))
+      (setq elneo-room--refetching nil)
+      (message "Matrix [%s] history refetch failed: %s — current page kept"
+               elneo-room--profile (elneo-server--error-string event))))
+   (elneo-room--backfilled
+    ;; The page in flight was an older page; live content is on
+    ;; display, so only the echo area mentions the failure.
+    (setq elneo-room--refetching nil)
+    (message "Matrix [%s] history page failed: %s" elneo-room--profile
+             (elneo-server--error-string event)))
+   (t
+    (setq elneo-room--refetching nil)
     (elneo-room--set-notice
      (format "History failed: %s — C-c C-r refetches"
              (elneo-server--error-string event)))
-    (when (< elneo-room--history-retries elneo-room-history-retries-max)
-      (setq elneo-room--history-retries (1+ elneo-room--history-retries))
-      ;; Spaced to outlast a daemon's start-up: doubling from 2s,
-      ;; capped at 30s, and dropped on the floor once history has
-      ;; landed (the guard in the closure).
-      (let* ((buf (current-buffer))
-             (delay (min 30 (* 2 elneo-room--history-retries)))
-             (profile elneo-room--profile))
-        (run-with-timer
-         delay nil
-         (lambda ()
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (when (and (not elneo-room--backfilled)
-                          (< elneo-room--history-retries
-                             elneo-room-history-retries-max)
-                          (elneo-server-live-p profile))
-                 (elneo-room--backfill 50))))))))))
+    (if (< elneo-room--history-retries elneo-room-history-retries-max)
+        (progn
+          (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+          (elneo-room--schedule-history-retry nil))
+      ;; The retries ran out: cancel the pending alert jump before a
+      ;; later refill fires it as a point move.
+      (setq elneo-room--pending-jump-event-id nil)
+      (message "Matrix: the room's history did not arrive — the message jump is cancelled; C-c C-r refetches")))))
 
 (defun elneo-room--set-notice (text)
   "Show the failure notice TEXT in this room buffer.
@@ -5230,28 +6289,34 @@ notice on the spot; a filled one carries the notice to the next
 render (and the next successful page clears it).  nil clears."
   (setq elneo-room--notice text)
   (unless elneo-room--backfilled
+    (let ((draft (elneo-room--draft-text)))
+      (when (> (length draft) 0)
+        (setq elneo-room--pending-draft draft)))
+    (when (markerp elneo-room--input-beg)
+      (set-marker elneo-room--input-beg nil))
     (let ((inhibit-read-only t))
       (erase-buffer)
       (elneo-room--header (elneo-room-get elneo-room--profile elneo-room--room-id)))))
 
 (defun elneo-room-refetch ()
-  "Refetch the first page of history in this room.
+  "Refetch the first page of history in this room or thread view.
 The escape hatch for a fetch or render that failed: it clears the
-notice and repeats the backfill from a fresh state.  The failure
+notice and repeats the backfill from a fresh state.  In a thread
+view it refetches the thread's first page instead.  The current
+page stays on screen until the new one lands; a failed refetch
+keeps it there and reports the error in the echo area.  The failure
 notices (`--history-failed', the render error path) point here."
   (interactive)
-  (when elneo-room--thread-root
-    (user-error "A thread view refetches with its room buffer"))
   (unless (and elneo-room--profile (elneo-server-live-p elneo-room--profile))
     (user-error "Matrix server not running for profile: %s" elneo-room--profile))
+  (elneo-room--begin-refill)
   (setq elneo-room--notice nil
-        elneo-room--backfilled nil
-        elneo-room--end-token nil
-        elneo-room--history-retries 0
-        elneo-room--loading-older nil)
-  (let ((inhibit-read-only t))
-    (erase-buffer))
-  (elneo-room--backfill 50))
+        elneo-room--history-retries 0)
+  (if elneo-room--thread-root
+      (progn
+        (require 'elneo-thread)
+        (elneo-thread--fetch-first-page))
+    (elneo-room--backfill 50)))
 
 (defun elneo-room--on-history (profile event)
   "Handle a successful updateRoomMessages page for PROFILE.
@@ -5266,7 +6331,6 @@ without room_id, routed to the requesting view by
       (let* ((entries (mapcar #'elneo-room--message-from-entry
                               (alist-get 'messages event)))
              (end (alist-get 'end event))
-             (first-page (not (buffer-local-value 'elneo-room--backfilled buffer)))
              ;; All frames: with a multi-display or eyebrowse setup the
              ;; room's window often lives on a frame that is not the
              ;; selected one when the response arrives.  A
@@ -5275,30 +6339,29 @@ without room_id, routed to the requesting view by
              ;; the buffer instead of the end (the entry cursor bug).
              (window (get-buffer-window buffer t)))
         (with-current-buffer buffer
-          (if first-page
-              (elneo-room--render-first-page entries end window)
-            (progn
-              (elneo-room--prepend-older-page entries end window)
-              ;; A jump-in-progress re-checks after every older page.
-              (when elneo-room--jump-target
-                (elneo-room--jump-drive)))))))))
+          (if (elneo-room--page-replace-p)
+              (progn
+                (setq elneo-room--refetching nil)
+                (elneo-room--render-first-page entries end window))
+            (elneo-room--prepend-older-page entries end window)))))))
 
 (defun elneo-room--render-first-page (entries end window)
   "Full re-render: header, ENTRIES, then the input area.
-The reader's position is kept via event-id anchoring; the draft
-survives the re-render (used by the room-keys backfill too).  A
-cursor inside the draft is kept as well: spontaneous re-renders
-\(room keys arriving — common right after a fresh session's key
-imports) must not yank it out of mid-draft typing."
+The view is kept via event-id anchoring; the draft survives the
+re-render (used by the room-keys backfill too).  Point, the
+buffer's and every window's, goes back to where it was in its
+message or in the draft (`elneo-room--reader-places'): spontaneous
+re-renders (room keys arriving — common right after a fresh
+session's key imports) must not carry a reader off what they were
+reading, or yank a cursor out of mid-draft typing."
   (let* ((at-end (or (null window) (elneo-room--window-at-end-p window)))
          (anchor-id (unless at-end (elneo-room--first-visible-event-id window)))
          (live-draft (elneo-room--draft-text))
          (draft (if (> (length live-draft) 0)
                     live-draft
                   elneo-room--pending-draft))
-         (draft-offset (and elneo-room--backfilled
-                            (>= (point) (elneo-room--input-beg-pos))
-                            (- (point) (elneo-room--input-beg-pos)))))
+         (places (elneo-room--reader-places))
+         anchored-window)
     (when elneo-room--keys-timer
       (cancel-timer elneo-room--keys-timer)
       (setq elneo-room--keys-timer nil))
@@ -5307,11 +6370,24 @@ imports) must not yank it out of mid-draft typing."
     ;; must not leave the buffer half-erased: the previous content —
     ;; with the per-view state it was rendered from — is put back, the
     ;; error shows as a notice, and the next backfill redoes the render.
-    (let ((prev (when elneo-room--backfilled (buffer-string)))
+    (let ((prev-buffer (when elneo-room--backfilled (buffer-string)))
+          (prev-input-offset
+           (and elneo-room--backfilled
+                (elneo-room--input-area-p)
+                (- (marker-position elneo-room--input-beg) (point-min))))
+          (prev-append-offset
+           (and elneo-room--backfilled
+                (markerp elneo-room--append-point)
+                (eq (marker-buffer elneo-room--append-point) (current-buffer))
+                (marker-position elneo-room--append-point)
+                (- (marker-position elneo-room--append-point) (point-min))))
           (prev-backfilled elneo-room--backfilled)
           (prev-end-token elneo-room--end-token)
           (prev-last-event-id elneo-room--last-event-id)
-          (prev-history-retries elneo-room--history-retries))
+          (prev-history-retries elneo-room--history-retries)
+          (prev-seen elneo-room--seen)
+          (prev-reactions (and (hash-table-p elneo-room--reactions)
+                               (copy-hash-table elneo-room--reactions))))
       (condition-case err
           (progn
             (let ((inhibit-read-only t))
@@ -5333,27 +6409,33 @@ imports) must not yank it out of mid-draft typing."
             (elneo-room--reset-input-area draft)
             (if (or at-end (null anchor-id))
                 (elneo-room--show-end window)
-              (elneo-room--restore-anchor anchor-id window)))
+              (setq anchored-window
+                    (elneo-room--restore-anchor anchor-id window))))
         (error
          (let ((inhibit-read-only t))
            (erase-buffer)
-           (insert (or prev ""))
+           (insert (or prev-buffer ""))
            (setq elneo-room--backfilled prev-backfilled
                  elneo-room--end-token prev-end-token
                  elneo-room--last-event-id prev-last-event-id
                  elneo-room--history-retries prev-history-retries
+                 elneo-room--seen prev-seen
+                 elneo-room--reactions prev-reactions
                  elneo-room--pending-draft nil)
+           (when prev-input-offset
+             (setq elneo-room--input-beg
+                   (copy-marker (+ (point-min) prev-input-offset) nil))
+             (when prev-append-offset
+               (setq elneo-room--append-point
+                     (copy-marker (+ (point-min) prev-append-offset) t))))
            (elneo-room--set-notice
-            (format "History render failed: %s — C-c C-r refetches" err))
+            (format "History render failed: %s — C-c C-r refetches" err)))
+         (unless (elneo-room--input-area-p)
            (elneo-room--reset-input-area draft))
-         (message "Matrix [%s] history render failed: %s" elneo-room--profile err))))
-    ;; Return the cursor to where it was inside the draft.  Only for
-    ;; the selected window — there the window's point is the buffer's,
-    ;; and only a typing cursor is worth preserving.  A pending jump
-    ;; still wins; it runs after this.
-    (when (and draft-offset (eq window (selected-window)))
-      (goto-char (min (point-max)
-                      (+ (elneo-room--input-beg-pos) draft-offset))))
+         (message "Matrix [%s] history render failed: %s — C-c C-r refetches"
+                  elneo-room--profile err))))
+    ;; A pending jump still wins; it runs after this.
+    (elneo-room--restore-reader-places places anchored-window)
     ;; An alert-initiated jump into a fresh buffer: the first page and
     ;; end-token exist now, so run the pending jump — it paginates
     ;; further back through `elneo-room--jump-drive' when the target
@@ -5390,41 +6472,55 @@ keeps the view and point where they were (auto-load, reply jumps),
          (window-points
           (mapcar (lambda (win)
                     (cons win (copy-marker (window-point win) t)))
-                  (get-buffer-window-list nil nil t))))
-    (let ((inhibit-read-only t))
-      (save-excursion
-        ;; The room's history begins at the very top; a thread view's
-        ;; begins below the pinned root (`elneo-room--prepend-point',
-        ;; a marker so re-renders and erases keep it honest).
-        (goto-char (or (and (markerp elneo-room--prepend-point)
-                            (marker-buffer elneo-room--prepend-point)
-                            (marker-position elneo-room--prepend-point))
-                       (point-min)))
-        ;; Per-message separators: each prepended message compares its
-        ;; day with the message above it — the previous prepended
-        ;; message, or nothing for the very first (point-min).
-        (dolist (msg entries)
-          (elneo-room--append-messages (list msg)))
-        ;; The seam below the prepended page: the last prepended
-        ;; message is inserted ABOVE the old first line, so no
-        ;; per-message check ever compares those two — a day flip
-        ;; exactly at the seam (older page ends 23:59, rendered page
-        ;; starts 00:05) rendered no separator at all.  The ts
-        ;; ABOVE point is the last prepended message (its trailing
-        ;; newline carries it); the ts BELOW is the first
-        ;; already-rendered message's, skipping any separator or
-        ;; reply quote-line gap in between.
-        (when entries
-          (let ((above (get-text-property (1- (point)) 'elneo-room-ts))
-                (below (or (get-text-property (point) 'elneo-room-ts)
-                           (get-text-property
-                            (next-single-property-change
-                             (point) 'elneo-room-ts nil (point-max))
-                            'elneo-room-ts))))
-            (when (and above below
-                       (not (equal (elneo-room--day above)
-                                   (elneo-room--day below))))
-              (elneo-room--insert-day-separator below))))))
+                  (get-buffer-window-list nil nil t)))
+         (markers (delq nil (append (mapcar #'cdr window-points)
+                                    (list start-marker point-marker)))))
+    ;; The markers are consumed as the page lands.  A render error mid
+    ;; page leaves them set: free them there, or the auto-load's retry
+    ;; accumulates one per showing window per fetch.  (The restore
+    ;; phase below runs after the fetch; its failure cannot retry and
+    ;; leaks nothing.)
+    (let ((free-markers (lambda () (dolist (marker markers)
+                                     (set-marker marker nil))))
+          (inhibit-read-only t))
+      (condition-case err
+          (save-excursion
+            ;; The room's history begins at the very top; a thread view's
+            ;; begins below the pinned root (`elneo-room--prepend-point',
+            ;; a marker so re-renders and erases keep it honest).
+            (goto-char (or (and (markerp elneo-room--prepend-point)
+				(marker-buffer elneo-room--prepend-point)
+				(marker-position elneo-room--prepend-point))
+			   (point-min)))
+            ;; Per-message separators: each prepended message compares its
+            ;; day with the message above it — the previous prepended
+            ;; message, or nothing for the very first (point-min).
+            (dolist (msg entries)
+              (elneo-room--append-messages (list msg)))
+            ;; The seam below the prepended page: the last prepended
+            ;; message is inserted ABOVE the old first line, so no
+            ;; per-message check ever compares those two — a day flip
+            ;; exactly at the seam (older page ends 23:59, rendered page
+            ;; starts 00:05) rendered no separator at all.  The ts
+            ;; ABOVE point is the last prepended message (its trailing
+            ;; newline carries it); the ts BELOW is the first
+            ;; already-rendered message's, skipping any separator or
+            ;; reply quote-line gap in between.
+            (when entries
+              (let ((above (get-text-property (1- (point)) 'elneo-room-ts))
+                    (below (or (get-text-property (point) 'elneo-room-ts)
+                               (get-text-property
+				(next-single-property-change
+				 (point) 'elneo-room-ts nil (point-max))
+				'elneo-room-ts))))
+		(when (and above below
+			   (not (equal (elneo-room--day above)
+                                       (elneo-room--day below))))
+		  (elneo-room--insert-day-separator below)))))
+        ;; A render failure must not strand the markers; rethrow for
+        ;; the caller's own handling.
+        (error (funcall free-markers)
+               (signal (car err) (cdr err)))))
     (setq elneo-room--end-token end)
     (goto-char point-marker)
     (pcase-dolist (`(,win . ,marker) window-points)
@@ -5448,7 +6544,11 @@ keeps the view and point where they were (auto-load, reply jumps),
     ;; The older page may contain own messages already covered by a
     ;; known receipt: re-run the read-marks pass over the grown history.
     (elneo-room--apply-read-marks)
-    (elneo-room--fetch-media-in-window window)))
+    (elneo-room--fetch-media-in-window window)
+    ;; A jump in progress re-checks after every older page. Adding it here
+    ;; prevents duplication.
+    (when elneo-room--jump-target
+      (elneo-room--jump-drive))))
 
 (defun elneo-room--message-from-entry (entry)
   "Convert a daemon MessageEntry alist to a message plist."
@@ -5577,25 +6677,48 @@ filter on :thread-root); a thread view has its own consumer."
 
 ;;; Live reaction updates
 
-(defun elneo-room--replace-reaction-line (pos event-id entries)
-  "At POS (the message line), swap the reaction line in place.
-Deletes the reaction line directly following the message line, if
-any, then reinserts the full refreshed list — nil ENTRIES leave no
-line behind (the daemon sends the complete list; empty means the
-line goes away)."
-  (let ((inhibit-read-only t))
-    (save-excursion
-      (goto-char pos)
-      (let ((msg-end (line-end-position))
-            (ts (get-text-property (point) 'elneo-room-ts)))
-        (when (get-text-property (min (point-max) (1+ msg-end))
-                                 'elneo-room-reaction-line)
-          (goto-char (1+ msg-end))
-          (delete-region (point)
-                         (min (point-max) (1+ (line-end-position)))))
-        (when entries
-          (goto-char (1+ msg-end))
-          (elneo-room--insert-reaction-line event-id ts entries))))))
+(defun elneo-room--replace-reaction-line (event-id entries)
+  "Replace EVENT-ID's reaction row inside its block.
+Deletes the existing row, found by `elneo-room-reaction-line' within
+the target block, and reinserts the full list — nil ENTRIES leave no
+row behind.  Without an existing row the new row lands at the end
+of the block."
+  (let* ((block (elneo-room--msg-block-bounds event-id))
+         (row (elneo-room--reaction-row-bounds event-id))
+         (insert-at (if row (car row) (and block (cdr block)))))
+    (when insert-at
+      (let* ((ts (or (and row (get-text-property (car row) 'elneo-room-ts))
+                     (plist-get (and (hash-table-p elneo-room--seen)
+                                     (gethash event-id elneo-room--seen))
+                                :ts)
+                     (when-let* ((anchor
+                                  (elneo-room--find-body-anchor event-id)))
+                       (get-text-property anchor 'elneo-room-ts))))
+             (block-id (or (and row
+                                (get-text-property (car row)
+                                                   'elneo-room-msg-block))
+                           (and block event-id)))
+             (layout (elneo-room--layout-at
+                      (or (and row (car row))
+                          (and block (car block)))))
+             (inhibit-read-only t))
+        (save-excursion
+          (when row
+            (delete-region (car row) (cdr row)))
+          (when entries
+            (goto-char insert-at)
+            (elneo-room--insert-reaction-line event-id ts entries layout)
+            (when block-id
+              (elneo-room--stamp-msg-block insert-at (point) block-id))
+            (elneo-room--stamp-layout insert-at (point) layout)))))))
+
+(defun elneo-room--record-reactions (event-id entries)
+  "Store reaction ENTRIES for EVENT-ID in the hash and seen plist."
+  (puthash event-id entries elneo-room--reactions)
+  (when-let* ((msg (gethash event-id elneo-room--seen)))
+    (puthash event-id
+             (plist-put (copy-sequence msg) :reactions entries)
+             elneo-room--seen)))
 
 (defun elneo-room--on-reactions-update (upd)
   "Reactions-update hook: rewrite the target's reaction line in place.
@@ -5610,9 +6733,9 @@ means the line goes away."
                (buffer-local-value 'elneo-room--backfilled buffer)
                (hash-table-p (buffer-local-value 'elneo-room--reactions buffer)))
       (with-current-buffer buffer
-        (puthash event-id entries elneo-room--reactions)
-        (when-let* ((pos (elneo-room--find-event event-id)))
-          (elneo-room--replace-reaction-line pos event-id entries))))
+        (elneo-room--record-reactions event-id entries)
+        (when (elneo-room--msg-block-bounds event-id)
+          (elneo-room--replace-reaction-line event-id entries))))
     ;; Pass-over: the reaction's own id advances the read marker
     ;; when a window follows the live end, whether or not this
     ;; session renders the target at all.
@@ -5790,99 +6913,39 @@ message."
 
 (defun elneo-room--block-bounds (event-id)
   "Cons (BEG . END) of EVENT-ID's rendered block, or nil.
-The block is the message's last line (the indented body line for a
-reply or picture), the name line above it when there is one, the
-reaction line below it when there is one, and the caption or tag
-lines a media fetch inserts under the body — exactly the region
-`elneo-room--replace-message' re-renders and the send lifecycle
-deletes (`elneo-room--remove-message').  nil when the event is
-not rendered here."
-  (let ((pos (elneo-room--find-event event-id)))
-    (when pos
-      (save-excursion
-        (goto-char pos)
-        (let* ((line-beg (line-beginning-position))
-               (msg-end (line-end-position))
-               ;; A reply's or picture's block starts one line up:
-               ;; the reply's line above always ends inside the quote
-               ;; span, the picture's carries `elneo-room-name-line',
-               ;; and nothing else in the buffer has either.  A rich
-               ;; body may span many lines — they all carry
-               ;; `elneo-room-rich-block' with the event id — so
-               ;; walk up over those first.  For a single-line
-               ;; message the (- 2) probe falls on ordinary text (or
-               ;; the header), never a match.
-               (block-beg (save-excursion
-                            (goto-char line-beg)
-                            (while (and (> (point) (point-min))
-                                        (or (equal (get-text-property
-                                                    (- (point) 2)
-                                                    'elneo-room-rich-block)
-                                                   event-id)
-                                            (equal (get-text-property
-                                                    (- (point) 2)
-                                                    'elneo-room-msg-block)
-                                                   event-id)))
-                              (goto-char (line-beginning-position 0)))
-                            (if (or (get-text-property
-                                     (max (point-min) (- (point) 2))
-                                     'elneo-room-quote)
-                                    (get-text-property
-                                     (max (point-min) (- (point) 2))
-                                     'elneo-room-name-line))
-                                (save-excursion
-                                  (goto-char (1- (point)))
-                                  (line-beginning-position))
-                              (point))))
-               (block-end (save-excursion
-                            (goto-char (min (point-max) (1+ msg-end)))
-                            ;; The block extends downward over its own
-                            ;; extra lines: poll option lines, the
-                            ;; reaction line, and the media fetch's
-                            ;; caption/tag lines (they carry the event
-                            ;; id).  Point ends on the first char of
-                            ;; the next content — the block ends
-                            ;; exactly there (the last extra line's
-                            ;; newline is one back, and already
-                            ;; deleted).
-                            (while (and (< (point) (point-max))
-                                        (or (get-text-property (point)
-                                                               'elneo-room-poll-line)
-                                            (get-text-property (point)
-                                                               'elneo-room-reaction-line)
-                                            (equal (get-text-property
-                                                    (point) 'elneo-room-event-id)
-                                                   event-id)))
-                              (goto-char (min (point-max) (1+ (line-end-position)))))
-                            (point))))
-          (cons block-beg block-end))))))
+The bounds are the contiguous `elneo-room-msg-block' membership
+stamped when the block was rendered, including its trailing newline.
+nil when the event is not rendered here."
+  (elneo-room--msg-block-bounds event-id))
 
 (defun elneo-room--replace-message (event-id msg &optional new-id)
   "Re-render the message block of EVENT-ID with the content MSG in place.
-The block is the message's last line (the indented body line for a
-reply or picture), the name line above it when there is one, and
-the reaction line below it when there is one.  MSG becomes the
-seen-table entry; properties are re-laid exactly where
-`elneo-room--append-messages' lays them, so the read-marker walker
-and day-separator logic keep working unchanged.
+The exact `elneo-room-msg-block' bounds are deleted and the block is
+re-inserted through the shared insert and stamp path.  MSG becomes
+the seen-table entry; properties are re-laid exactly where
+`elneo-room--append-messages' lays them, so read tracking and
+day-separator logic keep working unchanged.
 
 With NEW-ID the block, the seen entry and MSG's `:event-id'
 re-key to it — the send lifecycle swaps a provisional id for the
 server's event id (`elneo-room--on-send-ack') and a retried send
 re-keys to a fresh provisional id.  An event not rendered here
 (older page not loaded, other buffer) is a no-op."
-  (let ((bounds (elneo-room--block-bounds event-id)))
+  (let ((bounds (elneo-room--msg-block-bounds event-id)))
     (when bounds
       (let* ((id (or new-id event-id))
+             (layout (elneo-room--layout-at (car bounds)))
+             (reactions (and (hash-table-p elneo-room--reactions)
+                             (gethash id elneo-room--reactions)))
              (inhibit-read-only t))
         (save-excursion
           (goto-char (car bounds))
           (let* ((block-beg (car bounds))
                  (block-end (cdr bounds))
                  (ts (or (plist-get msg :ts)
-                         (get-text-property
-                          (elneo-room--find-event event-id)
-                          'elneo-room-ts))))
+                         (when-let* ((anchor
+                                      (elneo-room--find-body-anchor event-id)))
+                           (get-text-property anchor 'elneo-room-ts)))))
             ;; A stale in-flight fetch would block a re-rendered media
             ;; placeholder; the quote's and rich body images' synthetic
             ;; ids likewise.  Any pending key prefixed with the OLD
@@ -5895,6 +6958,9 @@ re-keys to a fresh provisional id.  An event not rendered here
                        elneo-room--media-pending))
             (delete-region block-beg block-end)
             (setq msg (plist-put msg :event-id id))
+            (setq msg (plist-put msg :ts ts))
+            ;; The reactions hash is authoritative for row rendering.
+            (setq msg (plist-put msg :reactions reactions))
             (puthash id msg elneo-room--seen)
             (unless (equal id event-id)
               ;; A re-key must not leave the old entry behind: reply,
@@ -5906,16 +6972,13 @@ re-keys to a fresh provisional id.  An event not rendered here
               (setq msg (elneo-anon--message msg elneo-room--room-id
                                              elneo-room--members)))
             (goto-char block-beg)
-            (elneo-room--insert-message msg)
-            ;; Props in the same order and places as
-            ;; `elneo-room--append-messages' — the layout comment
-            ;; there is authoritative; the shared block hoist keeps
-            ;; the two sites in lock-step.
-            (elneo-room--stamp-message-block
-             id ts msg
-             (and (hash-table-p elneo-room--reactions)
-                  (gethash id elneo-room--reactions))
-             block-beg)
+            (let ((body-anchor (elneo-room--insert-message msg layout)))
+              ;; Props in the same order and places as
+              ;; `elneo-room--append-messages' — the layout comment
+              ;; there is authoritative; the shared block hoist keeps
+              ;; the two sites in lock-step.
+              (elneo-room--stamp-message-block
+               id ts msg block-beg body-anchor))
             ;; A re-rendered media message re-inserted its placeholder;
             ;; a displayed buffer fetches the thumbnail now instead of
             ;; waiting for the next scroll pass.
@@ -7220,12 +8283,19 @@ buffer the render resolved once for all sections."
 
 ;;; Jump to a reply's parent
 
+(defun elneo-room--drop-jump-origin ()
+  "Free the origin marker of a consumed or abandoned jump."
+  (when (markerp elneo-room--jump-origin)
+    (set-marker elneo-room--jump-origin nil))
+  (setq elneo-room--jump-origin nil))
+
 (defun elneo-room--jump-land (pos)
   "Land a jump at POS: mark where it was asked for, move point there."
   (push-mark (or (and (markerp elneo-room--jump-origin)
                       (marker-position elneo-room--jump-origin))
                  (point))
              t)
+  (elneo-room--drop-jump-origin)
   (if-let* ((win (get-buffer-window (current-buffer) t)))
       (with-selected-window win
         (goto-char pos)
@@ -7238,10 +8308,11 @@ buffer the render resolved once for all sections."
 Already-rendered targets jump directly; otherwise bounded
 auto-pagination runs until it lands or history is exhausted."
   (setq elneo-room--jump-origin (point-marker))
-  (let ((pos (elneo-room--find-event target-id)))
+  (let ((pos (elneo-room--find-body-line target-id)))
     (cond
      (pos (elneo-room--jump-land pos))
      ((null elneo-room--end-token)
+      (elneo-room--drop-jump-origin)
       (message "Matrix: referenced message not in loaded history"))
      (t
       (setq elneo-room--jump-target target-id
@@ -7259,13 +8330,13 @@ bounds it."
 (defun elneo-room--jump-drive ()
   "Continue a pending jump after an older page landed."
   (let ((pos (and elneo-room--jump-target
-                  (elneo-room--find-event elneo-room--jump-target))))
+                  (elneo-room--find-body-line elneo-room--jump-target))))
     ;; Counted on landing, so the limit is the pages fetched.
     (setq elneo-room--jump-pages (1+ elneo-room--jump-pages))
     (cond
      (pos
-      (elneo-room--jump-stop)
-      (elneo-room--jump-land pos))
+      (elneo-room--jump-land pos)
+      (elneo-room--jump-stop))
      ((or (null elneo-room--end-token)
           (>= elneo-room--jump-pages elneo-room-jump-page-limit))
       (elneo-room--jump-stop)
@@ -7276,7 +8347,28 @@ bounds it."
 (defun elneo-room--jump-stop ()
   "End a pending jump."
   (setq elneo-room--jump-target nil
-        elneo-room--jump-pages 0))
+        elneo-room--jump-pages 0)
+  (elneo-room--drop-jump-origin))
+
+(defun elneo-room--begin-refill ()
+  "Start a refill: drop in-flight history answers and end any jump.
+The refill replaces the pages a jump was paging through, so the jump
+does not survive it: continuing would refetch the dropped pages and
+could move point long after the reader moved on.  A pending jump ends
+quietly, leaving the reader where the refill lands.  The generation
+bump makes every answer already in flight stale.  The current page
+stays on screen: `elneo-room--refetching' makes the next history
+answer render a fresh first page."
+  (let ((jumping (or elneo-room--jump-target
+                     elneo-room--pending-jump-event-id)))
+    (elneo-room--jump-stop)
+    (setq elneo-room--pending-jump-event-id nil
+          elneo-room--loading-older nil
+          elneo-room--refetching t
+          elneo-room--history-generation
+          (1+ elneo-room--history-generation))
+    (when jumping
+      (message "Matrix: search for the referenced message ended"))))
 
 (defun elneo-room-jump-to-event (profile room-id event-id &optional stay-put)
   "Open PROFILE's ROOM-ID and put point on EVENT-ID.
@@ -7330,71 +8422,48 @@ default."
 (defun elneo-room--event-id-at (pos)
   "Event id at POS, or nil inside a reply's quote.
 Quotes carry a synthetic \"#quote\" id for the media pipeline and
-the parent's id as `elneo-room-reply-target' — the read-marker
-walker and point commands must never mistake either for the event
-under the cursor."
+the parent's id as `elneo-room-reply-target' — media lookups must
+never mistake either for the event under the cursor."
   (unless (get-text-property pos 'elneo-room-quote)
     (get-text-property pos 'elneo-room-event-id)))
 
 (defun elneo-room--event-id-enclosing (pos)
   "The event id of the message block enclosing POS, or nil.
-Only a block's last line carries the event id (the layout note in
-`elneo-room--append-messages'); this reads the whole-block marker
-`elneo-room-msg-block' instead, so any line of a message answers.
-A quote line never resolves — the parent stays the parent."
+Reads the whole-block marker `elneo-room-msg-block', so any line of
+a message answers and synthetic quote/media/rich-image ids never
+shadow the message.  A block not registered in
+`elneo-room--seen' does not resolve."
   (let ((id (get-text-property pos 'elneo-room-msg-block)))
-    (and id
-         (not (get-text-property pos 'elneo-room-quote))
-         (gethash id elneo-room--seen)
-         id)))
+    (if id
+        (and (gethash id elneo-room--seen) id)
+      ;; Rows inserted after the block stamp (async captions, redrawn
+      ;; reaction lines) still carry the base event id.
+      (let ((raw (get-text-property pos 'elneo-room-event-id)))
+        (and raw
+             (not (get-text-property pos 'elneo-room-quote))
+             (gethash raw elneo-room--seen)
+             raw)))))
 
 (defun elneo-room--event-id-at-point ()
   "The event id of the message the cursor is on, or nil.
-The cursor's own spot first (`elneo-room--event-id-at'), one
-character back (a cursor right after a message counts as on it),
-then the enclosing block — so any line of a multi-line message
-answers.  Point commands read the cursor through this; the
-read-marker stays with the strict walker, where a cursor inside a
-message must not resolve to it, or reading it would mark it read."
-  (or (elneo-room--event-id-at (point))
-      (and (> (point) (point-min))
-           (elneo-room--event-id-at (1- (point))))
-      (elneo-room--event-id-enclosing (point))))
+Point commands resolve through the enclosing block, so any row of
+a message — header, quote, body, media, poll, reaction, status —
+answers.  Read tracking uses its own body anchor."
+  (elneo-room--event-id-enclosing (point)))
 
 (defun elneo-room--event-before-point ()
-  "Event id of the newest event entirely above point, or nil.
-An event the cursor still sits inside does not count as read."
-  (let ((pos (point)) id)
-    ;; The character before point is the test, not point itself: at
-    ;; point-max Emacs reports the last character's rear-sticky
-    ;; property, which would wrongly treat the end of the buffer as
-    ;; "inside" the last event.
-    (when (and (> pos (point-min))
-               (elneo-room--event-id-at (1- pos)))
-      ;; Cursor inside an event's line: that event is not read, and
-      ;; the boundary moves to the start of its run.
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    ;; POS now sits in a gap, or at the start of an unread event's
-    ;; line (cursor on the line's first character, or the move
-    ;; above).  In the latter case skip that whole run first.
-    (when (elneo-room--event-id-at pos)
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    ;; A `previous-single-property-change' hop lands either on the
-    ;; END boundary of the previous event's run (id before POS) or
-    ;; on its START (id at POS); either way the run lies entirely
-    ;; below the boundary and is read.  Quote lines read as gaps
-    ;; (`elneo-room--event-id-at' is nil there — the layout comment
-    ;; in `elneo-room--append-messages') — with a synthetic
-    ;; media id in `full' style, the walk must land on the parent
-    ;; message's line, never on the quote.
-    (while (and (> pos (point-min))
-                (not (setq id (or (elneo-room--event-id-at (1- pos))
-                                  (elneo-room--event-id-at pos)))))
-      (setq pos (previous-single-property-change
-                 pos 'elneo-room-event-id nil (point-min))))
-    id))
+  "Event id of the newest message whose body anchor lies before point.
+The rendered body is marked by `elneo-room-body-anchor' on the first
+character after it.  A cursor in a header above the body or inside
+the body leaves that message unread; past the anchor it counts as
+read even with status, poll or reaction rows below."
+  (when (> (point) (point-min))
+    (or (get-text-property (1- (point)) 'elneo-room-body-anchor)
+        (let ((change (previous-single-property-change
+                       (point) 'elneo-room-body-anchor nil (point-min))))
+          (when (and change (> change (point-min)))
+            (get-text-property (1- change)
+                               'elneo-room-body-anchor))))))
 
 (defun elneo-room--maybe-mark-read (&optional window)
   "Record the read position, and send it once debounced.
@@ -7483,6 +8552,7 @@ Up to the cursor's position, or with ARG the newest event."
 Covers point at `point-min' (M-<) and `window-start' at `point-min'
 (mouse wheel up, which never moves point)."
   (when (and elneo-room--backfilled
+             (not elneo-room--refetching)
              elneo-room--end-token
              (not elneo-room--loading-older))
     (let ((window (selected-window)))
@@ -7506,6 +8576,12 @@ Covers point at `point-min' (M-<) and `window-start' at `point-min'
 NO-RATE-LIMIT skips the throttle — the reply-jump driver uses that;
 it is bounded by its page counter instead."
   (cond
+   (elneo-room--refetching
+    (if elneo-room--jump-target
+        (progn
+          (elneo-room--jump-stop)
+          (message "Matrix: search for the referenced message ended"))
+      (message "Matrix: history refresh in progress")))
    ((not elneo-room--end-token)
     (message "No older history available"))
    (elneo-room--loading-older)
@@ -7517,7 +8593,9 @@ it is bounded by its page counter instead."
    (t
     (setq elneo-room--loading-older t
           elneo-room--older-last (current-time)
-          elneo-room--older-mode mode)
+          elneo-room--older-mode mode
+          elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (if elneo-room--thread-root
         ;; A thread buffer pages up through its m.thread relation
         ;; pages; the callback lives in elneo-thread (lazy require —
@@ -7538,13 +8616,14 @@ it is bounded by its page counter instead."
 
 (defun elneo-room--refetch-debounced (buffer refill)
   "Arm BUFFER's keys-refetch debounce timer to run REFILL once.
-Armed only when BUFFER is live, already backfilled, and not
-already waiting on a previous keys burst.  The idle callback
-clears the pending flags before calling REFILL, so the next keys
-burst can arm again.  Returns the timer when a new one was armed,
-nil otherwise."
+Armed only when BUFFER is live, has a rendered page, is not already
+refetching, and is not already waiting on a previous keys burst.
+The idle callback clears the pending flags before calling REFILL, so
+the next keys burst can arm again.  Returns the timer when a new one
+was armed, nil otherwise."
   (when (and (buffer-live-p buffer)
              (buffer-local-value 'elneo-room--backfilled buffer)
+             (not (buffer-local-value 'elneo-room--refetching buffer))
              (null (buffer-local-value 'elneo-room--keys-timer buffer)))
     (with-current-buffer buffer
       (setq elneo-room--keys-timer
@@ -7552,8 +8631,8 @@ nil otherwise."
                                  (lambda (buf)
                                    (when (buffer-live-p buf)
                                      (with-current-buffer buf
-                                       (setq elneo-room--keys-timer nil
-                                             elneo-room--backfilled nil)
+                                       (setq elneo-room--keys-timer nil)
+                                       (elneo-room--begin-refill)
                                        (funcall refill))))
                                  buffer)))))
 
@@ -7662,45 +8741,40 @@ file's magic bytes."
         (setq pos (next-single-property-change
                    pos 'elneo-room-media-thumb nil hi))))))
 
-(defun elneo-room--find-event (id)
-  "Position of the first text run whose `elneo-room-event-id' equals ID.
-Unlike `text-property-any' this compares with `equal', which is
-what string event ids need."
+(defun elneo-room--find-media-placeholder (event-id)
+  "First unfetched media placeholder position for EVENT-ID, or nil.
+A placeholder is identified by its own `elneo-room-media-thumb' and
+synthetic or base event id properties, not by a surrounding run."
   (save-excursion
     (goto-char (point-min))
-    (catch 'found
-      (when (equal (get-text-property (point) 'elneo-room-event-id) id)
-        (throw 'found (point)))
-      (let ((limit (point-max)) pos)
+    (let ((limit (point-max)))
+      (catch 'found
         (while (< (point) limit)
-          (setq pos (next-single-property-change
-                     (point) 'elneo-room-event-id nil limit))
-          (when (>= pos limit)
-            (throw 'found nil))
-          (when (equal (get-text-property pos 'elneo-room-event-id) id)
-            (throw 'found pos))
-          (goto-char pos))
-        nil))))
+          (if (and (get-text-property (point) 'elneo-room-media-thumb)
+                   (equal (get-text-property (point) 'elneo-room-event-id)
+                          event-id))
+              (throw 'found (point))
+            ;; Step to the next change in either property: adjacent
+            ;; placeholders keep `thumb' t contiguous but change id.
+            (let ((next (min (or (next-single-property-change
+                                  (point) 'elneo-room-media-thumb
+                                  nil limit)
+                                 limit)
+                             (or (next-single-property-change
+                                  (point) 'elneo-room-event-id nil limit)
+                                 limit))))
+              (goto-char (if (<= next (point)) limit next)))))))))
 
 (defun elneo-room--on-media (buffer event-id event)
-  "Replace the placeholder for EVENT-ID in BUFFER with fetched media."
+  "Replace the placeholder for EVENT-ID in BUFFER with fetched media.
+The placeholder is located by its own properties; a callback whose
+placeholder is gone (already filled, or its block re-rendered
+without it) is a no-op."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (hash-table-p elneo-room--media-pending)
         (remhash event-id elneo-room--media-pending))
-      (let* ((run-beg (elneo-room--find-event event-id))
-             (run-end (and run-beg
-                           (next-single-property-change
-                            run-beg 'elneo-room-event-id nil (point-max))))
-             ;; Only an unfetched placeholder is replaceable: put-image
-             ;; keeps `elneo-room-media' on displayed images but drops
-             ;; `elneo-room-media-thumb', so keying on the thumb
-             ;; property skips them — and a message with several
-             ;; embedded images loads them one fetch at a time.
-             (beg (and run-beg
-                       (text-property-any
-                        run-beg (or run-end (point-max))
-                        'elneo-room-media-thumb t)))
+      (let* ((beg (elneo-room--find-media-placeholder event-id))
              (end (and beg
                        (next-single-property-change
                         beg 'elneo-room-media-thumb nil (point-max)))))
@@ -7719,7 +8793,12 @@ what string event ids need."
                   ;; the following text, not the placeholder.
                   (video (elneo-room--video-media-p
                           (get-text-property beg 'elneo-room-media-data)))
-                  (caption (get-text-property beg 'elneo-room-media-caption)))
+                  (caption (get-text-property beg 'elneo-room-media-caption))
+                  (layout (elneo-room--layout-at beg))
+                  (block-id (or (get-text-property beg 'elneo-room-msg-block)
+                                (get-text-property
+                                 beg 'elneo-room-media-base-id)
+                                event-id)))
               (save-excursion
                 (goto-char beg)
                 (delete-region beg end)
@@ -7730,21 +8809,49 @@ what string event ids need."
                          (if video "[video unavailable]" "[image unavailable]")
                          'face 'shadow 'read-only t
                          'elneo-room-event-id event-id))
-                (elneo-room--insert-media-caption caption event-id)))))))))
+                (elneo-room--insert-media-caption caption event-id layout)
+                (when block-id
+                  (elneo-room--stamp-msg-block beg (point) block-id))
+                (elneo-room--stamp-layout beg (point) layout)))))))))
 
-(defun elneo-room--insert-media-caption (caption event-id)
+(defun elneo-room--insert-media-caption (caption event-id layout)
   "Insert CAPTION on its own line under a just-inserted media cell,
-indented to the body column and linkified like a plain body.
-EVENT-ID rides on the whole run so `elneo-room--block-bounds'
-counts the line as part of the block and a re-render deletes it
-with the message, not orphaned under the fresh render."
+indented to LAYOUT's body column and linkified like a plain body.
+EVENT-ID rides on the whole run so the caption stays associated
+with its media for element lookups."
   (when (> (length caption) 0)
     (insert
      (propertize
-      (concat "\n" (make-string (elneo-room--body-column) ?\s)
-              (elneo-room--indent-newlines
-               (elneo-room--linkify-string caption)))
-      'elneo-room-event-id event-id))))
+      (concat "\n" (elneo-room--layout-indent layout)
+              (elneo-room--layout-indent-newlines
+               (elneo-room--linkify-string caption) layout))
+      'elneo-room-event-id event-id
+      'elneo-room-layout layout))))
+
+(defun elneo-room--media-display-image (file max-width max-height)
+  "The image object for FILE bounded by MAX-WIDTH/MAX-HEIGHT, or nil.
+nil means undisplayable — no conversion found, or `create-image'
+failed; the error surfaces before the caller deletes anything."
+  (let ((display (elneo--image-for-display file)))
+    (condition-case nil
+        (when display
+          (create-image display nil nil :ascent 100
+                        :max-width max-width :max-height max-height))
+      (error nil))))
+
+(defun elneo-room--degrade-props (media name event-id)
+  "Property list for the dim tag standing in for undisplayable media.
+`o'/RET stay on the original, the scanner does not re-fetch it,
+and it is read-only like the displayed image's alt text.  EVENT-ID
+for tags standing in for the image inline; a whole-line tag gets
+its ids from the line stamps."
+  `(face shadow
+         elneo-room-media ,(when media t)
+         elneo-room-media-data ,media
+         elneo-room-media-name ,name
+         read-only t
+         ,@(when event-id
+             (list 'elneo-room-event-id event-id))))
 
 (defun elneo-room--put-rich-image (beg end file)
   "Replace the rich-body image placeholder BEG..END with FILE's image.
@@ -7763,28 +8870,21 @@ working: the media properties ride on the image's alt text like in
 `put-image'.  `elneo-room-media-thumb' is never set on the
 inserted line, so the scanner does not re-fetch it.
 
-Block membership is the caption-line rule, with one twist: a line
-below the message's last body line carries the base event id (the
-`block-bounds' down-walk covers it), but a line landing mid-block
-— a wrapped rich body's earlier line — carries only the
-whole-block properties.  An event id there would come before the
-last body line and hijack `elneo-room--find-event', which must
-land on the last line for the reaction and remove paths."
+A line below the message's last body line carries the base event
+id, but a line landing mid-block — a wrapped rich body's earlier
+line — carries only the whole-block properties.  An event id there
+would sit before the last body line and mislead element lookups
+that key on the message id."
   (let* ((media (get-text-property beg 'elneo-room-media-data))
          (name (get-text-property beg 'elneo-room-media-name))
          (base-id (get-text-property beg 'elneo-room-media-base-id))
          (index (get-text-property beg 'elneo-room-media-index))
          (height (get-text-property beg 'elneo-room-media-height))
+         (layout (elneo-room--layout-at beg))
          ;; The image exists before the delete: a create failure must
          ;; not strand a deleted placeholder.
-         (display (elneo--image-for-display file))
-         (img (condition-case nil
-                  (when display
-                    (create-image display nil nil :ascent 100
-                                  :max-height (or height
-                                                  (* 2 (default-font-height)))
-                                  :max-width 320))
-                (error nil)))
+         (img (elneo-room--media-display-image
+               file 320 (or height (* 2 (default-font-height)))))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)
@@ -7810,7 +8910,7 @@ land on the last line for the reaction and remove paths."
              ;; either sentence direction: the classification must
              ;; see the block's next body line, not a sibling's
              ;; image line, or an out-of-order landing would stamp
-             ;; this line with the block id and hijack find-event.
+             ;; this line with the block id.
              (below (save-excursion
                       (while (and (< (line-end-position) (point-max))
                                   (get-text-property (1+ (point))
@@ -7827,7 +8927,7 @@ land on the last line for the reaction and remove paths."
                               (get-text-property below
                                                  'elneo-room-rich-block))
                           base-id))))
-        (insert "\n" (make-string (elneo-room--body-column) ?\s))
+        (insert "\n" (elneo-room--layout-indent layout))
         (if img
             (insert-image
              img
@@ -7838,13 +8938,11 @@ land on the last line for the reaction and remove paths."
                          'read-only t))
           ;; No display: the span is gone, a dim tag keeps the media
           ;; findable.
-          (insert (propertize "[image]"
-                              'face 'shadow
-                              'elneo-room-media (when media t)
-                              'elneo-room-media-data media
-                              'elneo-room-media-name name)))
+          (insert (apply #'propertize "[image]"
+                         (elneo-room--degrade-props media name nil))))
         ;; Line stamps: the whole run is the image line, so a sibling
         ;; probe (or `o'/`s' at any position of it) sees the facts.
+        (put-text-property line-beg (point) 'read-only t)
         (put-text-property line-beg (point)
                            'elneo-room-msg-block base-id)
         (put-text-property line-beg (point)
@@ -7855,7 +8953,8 @@ land on the last line for the reaction and remove paths."
                            'elneo-room-media-index index)
         (unless mid-block
           (put-text-property line-beg (point)
-                             'elneo-room-event-id base-id))))))
+                             'elneo-room-event-id base-id))
+        (elneo-room--stamp-layout line-beg (point) layout)))))
 
 (defun elneo-room--put-image (beg end file event-id)
   "Replace BEG..END with the image stored at FILE.
@@ -7890,15 +8989,10 @@ block."
          ;; FILE has no reliable extension (thumbs are cached
          ;; extensionless), so display type comes from content —
          ;; with a conversion when this Emacs cannot display it.
-         (display (elneo--image-for-display file))
-         ;; An error from create-image (a corrupt file, say) counts
-         ;; as undisplayable here, before anything is deleted — the
-         ;; caller's error handler never faces a deleted placeholder.
-         (img (condition-case nil
-                  (when display
-                    (create-image display nil nil :ascent 100
-                                  :max-width 320 :max-height 240))
-                (error nil)))
+         (img (elneo-room--media-display-image file 320 240))
+         (block-id (or (get-text-property beg 'elneo-room-msg-block)
+                       event-id))
+         (layout (elneo-room--layout-at beg))
          (inhibit-read-only t))
     (save-excursion
       (delete-region beg end)
@@ -7915,23 +9009,60 @@ block."
                                           'elneo-room-media-name name
                                           'read-only t))
             (insert " ")
-            (elneo-room--insert-media-caption caption event-id))
+            (elneo-room--insert-media-caption caption event-id layout))
         (let ((kind (if video "video" "image")))
-          (insert (propertize
-                   (if name (format "[%s: %s]" kind name)
-                     (format "[%s]" kind))
-                   'face 'shadow
-                   'elneo-room-media (when media t)
-                   'elneo-room-media-data media
-                   'elneo-room-media-name name
-                   'elneo-room-event-id event-id))
-          (elneo-room--insert-media-caption caption event-id))))))
+          (insert (apply #'propertize
+                         (if name (format "[%s: %s]" kind name)
+                           (format "[%s]" kind))
+                         (elneo-room--degrade-props media name event-id)))
+          (elneo-room--insert-media-caption caption event-id layout)))
+      (when block-id
+        (elneo-room--stamp-msg-block beg (point) block-id))
+      (elneo-room--stamp-layout beg (point) layout))))
 
 ;;; Downloaded files
 
 (defun elneo-room--media-name (media)
   "Original file name of a media alist MEDIA, when the sender set one."
   (alist-get 'filename media))
+
+(defconst elneo-room--media-mime-extensions
+  '(("image/jpeg" . "jpg") ("image/png" . "png") ("image/gif" . "gif")
+    ("image/webp" . "webp") ("image/avif" . "avif") ("image/heic" . "heic")
+    ("image/heif" . "heif")
+    ("video/mp4" . "mp4") ("video/webm" . "webm")
+    ("video/quicktime" . "mov") ("video/3gpp" . "3gp")
+    ("video/x-matroska" . "mkv")
+    ("audio/mpeg" . "mp3") ("audio/mp4" . "m4a") ("audio/x-m4a" . "m4a")
+    ("audio/ogg" . "ogg") ("audio/opus" . "opus") ("audio/aac" . "aac")
+    ("audio/wav" . "wav") ("audio/x-wav" . "wav")
+    ("audio/flac" . "flac") ("audio/webm" . "weba")
+    ("application/pdf" . "pdf"))
+  "MIME types whose file extension is worth spelling out.
+Cache files otherwise stay extensionless when the event carries no
+file name, and Android's content provider derives the type from the
+name — without it the system offers document browsers, not the
+gallery or a media player.")
+
+(defun elneo-room--mime-extension (mime)
+  "A file extension for MIME, or nil."
+  (when (stringp mime)
+    (let* ((base (downcase (car (split-string mime ";"))))
+           (sub (and (string-match "\\`[^/]+/\\([^/]+\\)\\'" base)
+                     (match-string 1 base))))
+      (or (cdr (assoc base elneo-room--media-mime-extensions))
+          (and sub (string-match-p "\\`[a-z0-9]+\\'" sub) sub)))))
+
+(defun elneo-room--media-file-name (name media)
+  "NAME for MEDIA's download, with an extension when it lacks one.
+An empty or nil NAME becomes \"media\".  The extension comes from
+MEDIA's mimetype, so the cache file — and Android's content
+provider, which derives the type from the name — knows what the
+file is even when the event carried no file name."
+  (let* ((name (if (and (stringp name) (> (length name) 0)) name "media"))
+         (ext (and (not (file-name-extension name))
+                   (elneo-room--mime-extension (alist-get 'mimetype media)))))
+    (if ext (concat name "." ext) name)))
 
 (defun elneo-room--media-size-tag (media)
   "Human-readable \" (size, duration)\" suffix for MEDIA, or \"\"."
@@ -8198,7 +9329,7 @@ the played face."
          elneo-room--profile (alist-get 'source media) "file"
          (lambda (_profile event)
            (elneo-room--on-voice-file buffer event-id event))
-         "voice")))))
+         (elneo-room--media-file-name "voice" media))))))
 
 (defun elneo-room--on-voice-file (buffer event-id event)
   "Play the `updateMediaFile' response EVENT for voice note EVENT-ID.
@@ -8236,8 +9367,9 @@ arrives as a copy it can."
          (media (cdr hit)))
     (if (not media)
         (user-error "No media at point")
-      (let* ((name (or (get-text-property (car hit) 'elneo-room-media-name)
-                       "media"))
+      (let* ((name (elneo-room--media-file-name
+                    (get-text-property (car hit) 'elneo-room-media-name)
+                    media))
              (buffer (current-buffer)))
         (message "Matrix: downloading %s..." name)
         (elneo-download-media
@@ -8257,8 +9389,9 @@ defaulting to the media's file name."
          (media (cdr hit)))
     (if (not media)
         (user-error "No media at point")
-      (let* ((name (or (get-text-property (car hit) 'elneo-room-media-name)
-                       "media"))
+      (let* ((name (elneo-room--media-file-name
+                    (get-text-property (car hit) 'elneo-room-media-name)
+                    media))
              ;; The prompt can hand back a `~/'-abbrevation or a
              ;; relative name exactly as typed; the copy below must
              ;; see it expanded (the save-dir branch expands through

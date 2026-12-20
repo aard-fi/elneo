@@ -186,16 +186,18 @@
   (defvar mx-end)
   (defun mx-placeholder (media-data name &optional caption)
     "Insert a placeholder at point and record its bounds."
-    (insert "before ")
-    (setq mx-beg (point))
-    (insert (propertize (format "[image: %s]" name)
-                        'elneo-room-media-thumb t
-                        'elneo-room-media-data media-data
-                        'elneo-room-media-name name
-                        'elneo-room-media-caption caption
-                        'elneo-room-event-id "$ev"))
-    (setq mx-end (point))
-    (insert " after"))
+    (let ((start (point)))
+      (insert "before ")
+      (setq mx-beg (point))
+      (insert (propertize (format "[image: %s]" name)
+                          'elneo-room-media-thumb t
+                          'elneo-room-media-data media-data
+                          'elneo-room-media-name name
+                          'elneo-room-media-caption caption
+                          'elneo-room-event-id "$ev"))
+      (setq mx-end (point))
+      (insert " after")
+      (put-text-property start (point) 'elneo-room-msg-block "$ev")))
 
   (defun mx-reset ()
     "Clear the scratch buffer for the next placeholder round.
@@ -336,6 +338,15 @@ A video's play prefix is deliberately read-only, so plain
         (mx-check "put-image: the caption carries the event id"
                   (and pos (get-text-property pos 'elneo-room-event-id))
                   "$ev")
+        (mx-check "put-image: the replacement and caption are read-only"
+                  (list (get-text-property pos 'read-only)
+                        (get-text-property
+                         (save-excursion
+                           (goto-char (point-min))
+                           (search-forward "[image]")
+                           (match-beginning 0))
+                         'read-only))
+                  (list t t))
         ;; The caption line belongs to the message block: block-bounds
         ;; must reach past it, or a re-render orphans the line under
         ;; the fresh render.
@@ -400,7 +411,33 @@ A video's play prefix is deliberately read-only, so plain
                              (goto-char (point-min))
                              (search-forward "a caption")
                              (point)))))
-                t))
+                t)
+      (mx-check "on-media: the failure caption carries the block id"
+                (get-text-property
+                 (save-excursion
+                   (goto-char (point-min))
+                   (search-forward "a caption")
+                   (match-beginning 0))
+                 'elneo-room-msg-block)
+                "$ev")
+      (mx-check "on-media: failure marker and caption are read-only"
+                (list (get-text-property
+                       (save-excursion
+                         (goto-char (point-min))
+                         (search-forward "[image unavailable]")
+                         (match-beginning 0))
+                       'read-only)
+                      (get-text-property
+                       (save-excursion
+                         (goto-char (point-min))
+                         (search-forward "a caption")
+                         (match-beginning 0))
+                       'read-only))
+                (list t t))
+      (let ((text (buffer-string)))
+        (elneo-room--on-media buffer "$ev" '((error . "404")))
+        (mx-check "on-media: a stale callback is a no-op"
+                  (buffer-string) text)))
     (kill-buffer buffer))
 
   ;; ---- elneo-image--insert-file: the viewer names the file and

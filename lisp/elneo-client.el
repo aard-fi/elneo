@@ -472,6 +472,18 @@ pre-rename %s looks intact — check and copy it over"
          (record (append (elneo-client--room-record summary)
                          (list :profile profile :room-id room-id)
                          (and old (list :buffer (plist-get old :buffer))))))
+    ;; A summary snapshotted before a live event can arrive after it:
+    ;; keep the newer activity and preview instead of sorting the room back.
+    (when (and (numberp (plist-get old :last-activity))
+               (not (and (numberp (plist-get record :last-activity))
+                         (>= (plist-get record :last-activity)
+                             (plist-get old :last-activity)))))
+      (setq record (plist-put
+                    (plist-put
+                     (plist-put record
+                                :last-activity (plist-get old :last-activity))
+                     :last-event-id (plist-get old :last-event-id))
+                    :preview (plist-get old :preview))))
     (puthash key record elneo--rooms)
     (run-hook-with-args 'elneo-room-update-hook record)))
 
@@ -531,7 +543,10 @@ yields vectors, and `member' never matches a vector."
   "Handle updateNewMessage for PROFILE: update the room, notify UIs."
   (let* ((room-id (alist-get 'room_id event))
          (record (elneo-room-get profile room-id)))
-    (when record
+    ;; Member system lines render in the timeline but are not message
+    ;; activity: keep the bar's last real message and its sort place.
+    (when (and record
+               (not (equal (alist-get 'msgtype event) "m.member")))
       ;; Update the preview immediately; a fresh updateRoom also follows.
       (setq record (copy-sequence record))
       (plist-put record :preview (alist-get 'body event))

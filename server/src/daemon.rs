@@ -374,13 +374,14 @@ impl Inner {
         homeserver_url: Option<&str>,
     ) -> Result<Client> {
         let store_dir = self.data_dir.join("store");
+        // The webpki-roots client only where the platform verifier cannot
+        // run (no JVM on android); desktop keeps the OS stores, private
+        // CAs and all.
+        let builder = Client::builder().server_name(server_name);
+        #[cfg(target_os = "android")]
+        let builder = builder.http_client(build_http_client()?);
 
-        match Client::builder()
-            .server_name(server_name)
-            .sqlite_store(&store_dir, None)
-            .build()
-            .await
-        {
+        match builder.sqlite_store(&store_dir, None).build().await {
             Ok(client) => return Ok(client),
             Err(e) => {
                 warn!(
@@ -392,13 +393,41 @@ impl Inner {
         let url = homeserver_url
             .map(str::to_owned)
             .unwrap_or_else(|| format!("https://{server_name}"));
-        Client::builder()
-            .homeserver_url(url)
+        let builder = Client::builder().homeserver_url(url);
+        #[cfg(target_os = "android")]
+        let builder = builder.http_client(build_http_client()?);
+        builder
             .sqlite_store(&store_dir, None)
             .build()
             .await
             .context("Failed to build client")
     }
+}
+
+/// The reqwest client android Matrix SDK requests go through, verified
+/// against the compiled-in Mozilla root store instead of the platform
+/// verifier: rustls-platform-verifier needs an Android JVM init call
+/// this daemon cannot make, and every TLS connection died at that
+/// check (the on-device handshake hang).  The provider comes from the
+/// crate features (aws-lc-rs via matrix-sdk).  Desktop never calls
+/// this — the platform verifier keeps its OS store there.
+#[cfg(target_os = "android")]
+fn build_http_client() -> Result<reqwest::Client> {
+    // The provider from the crate features: aws-lc-rs, matrix-sdk's own
+    // choice (the process-wide resolution helper is private in this
+    // rustls, so the provider is named directly).
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("TLS protocol versions: {e:#}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(config)
+        .build()?)
 }
 
 pub struct ElneoDaemon {

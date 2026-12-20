@@ -19,9 +19,8 @@
   "A room buffer with marked message blocks, a roster, a room record.
 The blocks carry the real property layout (see
 `elneo-room--append-messages'): `elneo-room-msg-block' over each
-block from its first line, the event id on the last line only —
-the lines above it are the deliberate gaps the read-marker relies
-on — and a reply's quote refused the way the walkers refuse it.
+block from its first line through its trailing newline, and the
+event id on the last line only.
 The room record lands in a fresh buffer-local `elneo--rooms' so
 the label lookup answers."
   (let ((buf (generate-new-buffer " *mx-org-room*"))
@@ -45,7 +44,7 @@ the label lookup answers."
       ;; line only; the first line reads as a gap to the walkers.
       (setq beg (point))
       (insert "Alice: hello\nworld\n")
-      (put-text-property beg (1- (point))
+      (put-text-property beg (point)
                          'elneo-room-msg-block "$alice1")
       (save-excursion
         (goto-char beg)
@@ -64,7 +63,7 @@ the label lookup answers."
       (insert "↳ Alice: hi")
       (put-text-property quote-beg (point) 'elneo-room-quote t)
       (insert "\n     a reply\n")
-      (put-text-property beg (1- (point))
+      (put-text-property beg (point)
                          'elneo-room-msg-block "$bob1")
       (save-excursion
         (goto-char beg)
@@ -217,13 +216,13 @@ the label lookup answers."
               (plist-get org-store-link-plist :link))
             "elneo-event:mxtest/!room:hs.example/$bob1")
 
-  (mx-check "store: a quote line still declines to the room"
+  (mx-check "store: a quote line resolves to its containing message"
             (with-current-buffer (mx--room-buffer)
               (goto-char (point-min))
               (search-forward "↳")
               (org-store-link nil nil)
               (plist-get org-store-link-plist :link))
-            "elneo-room:mxtest/!room:hs.example")
+            "elneo-event:mxtest/!room:hs.example/$bob1")
 
   (mx-check "store: the empty line past the last block stays the room link"
             (with-current-buffer (mx--room-buffer)

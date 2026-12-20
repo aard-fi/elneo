@@ -16,7 +16,7 @@
 
 (require 'elneo-room)
 
-(declare-function elneo-room--replace-reaction-line "elneo-room" (pos event-id entries))
+(declare-function elneo-room--replace-reaction-line "elneo-room" (event-id entries))
 
 (defconst elneo-thread-page-size 50
   "Thread entries per page (the room buffer's page size).")
@@ -113,7 +113,8 @@ Returns the buffer."
         ;; stays one message away from `t' again.
         (elneo-thread--fetch-first-page)))
     (when (and existed (buffer-live-p buffer)
-               (not (buffer-local-value 'elneo-room--backfilled buffer)))
+               (or (not (buffer-local-value 'elneo-room--backfilled buffer))
+                   (buffer-local-value 'elneo-room--refetching buffer)))
       ;; Re-opening a view whose first page failed or never arrived:
       ;; without this the "Loading thread..." line survives forever — the
       ;; top-of-buffer pager gates on `backfilled' (room's
@@ -134,19 +135,26 @@ A failed response on the wire is a bare `@req' ack (`@ok' false,
 cannot be routed through the registry the way a successful page
 can; the closure that issued the fetch delivers it to the
 requesting view (`--page-failed').  Successful pages keep the
-registry-routed render path.  Arity is the pending-callback wire
-contract, `(profile event)': the profile arrives from the
-dispatcher and agrees with the buffer's buffer-local one."
-  (lambda (profile event)
-    (if (alist-get '@ok event nil nil #'equal)
-        (elneo-thread--on-history profile event)
+registry-routed render path.  A response from an earlier history
+generation is dropped: a refill or a newer request has taken over
+the view.  Arity is the pending-callback wire contract, `(profile
+event)': the profile arrives from the dispatcher and agrees with the
+buffer's buffer-local one."
+  (let ((generation (buffer-local-value 'elneo-room--history-generation
+                                        buffer)))
+    (lambda (profile event)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (elneo-thread--page-failed event))))))
+          (when (eql generation elneo-room--history-generation)
+            (if (alist-get '@ok event nil nil #'equal)
+                (elneo-thread--on-history profile event)
+              (elneo-thread--page-failed event))))))))
 
 (defun elneo-thread--fetch-first-page ()
   "Fetch the thread's newest page into this buffer."
   (let ((buf (current-buffer)))
+    (setq elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (elneo-room-thread-messages
      elneo-room--profile elneo-room--room-id elneo-room--thread-root
      elneo-thread-page-size nil (elneo-thread--page-callback buf))))
@@ -161,28 +169,64 @@ this only swaps the command and its callback."
      elneo-thread-page-size elneo-room--end-token
      (elneo-thread--page-callback buf))))
 
+(defun elneo-thread--schedule-retry (refill)
+  "Arm the retry timer for a failed thread fetch.
+REFILL non-nil retries a refill whose old page is still on screen;
+the timer keeps `elneo-room--refetching' set so the answer replaces
+the page.  Dropped if a newer request or a landing page moved the
+generation on; a stopped server clears the refill latch instead of
+leaving the kept page stuck."
+  (let ((buf (current-buffer))
+        (profile elneo-room--profile)
+        (generation elneo-room--history-generation))
+    (run-with-timer
+     (min 30 (* 2 elneo-room--history-retries)) nil
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (when (eql generation elneo-room--history-generation)
+             (if (not (elneo-server-live-p profile))
+                 (when (and refill elneo-room--refetching)
+                   (setq elneo-room--refetching nil)
+                   (message "Matrix [%s] thread history retry stopped: server not running — current page kept"
+                            profile))
+               (when (if refill
+                         (and elneo-room--backfilled
+                              elneo-room--refetching)
+                       (not elneo-room--backfilled))
+                 (elneo-thread--fetch-first-page))))))))))
+
 (defun elneo-thread--page-failed (event)
   "A failed fetch response arrived in this thread view.
-While the view is still unfilled, retry a few times, exactly the
-room's history-failure catch (a freshly started daemon may reject
-pages until its first sync seeds the rooms); a filled view keeps
-its page — its older pages are re-tried by the top-of-buffer pager,
-and this only clears the pager's in-flight latch."
+While the view is still unfilled, or a refill is still in flight,
+retry a few times, exactly the room's history-failure catch (a
+freshly started daemon may reject pages until its first sync seeds
+the rooms); a filled view keeps its page — its older pages are
+re-tried by the top-of-buffer pager, and this only clears the
+pager's in-flight latch."
   (message "Matrix [%s] thread fetch failed: %s"
            elneo-room--profile (elneo-server--error-string event))
   ;; As for a room page: a pending jump ends with the fetch.
   (elneo-room--jump-stop)
   (setq elneo-room--loading-older nil)
-  (when (and (null elneo-room--backfilled)
-             (< elneo-room--history-retries 3))
-    (setq elneo-room--history-retries (1+ elneo-room--history-retries))
-    (let ((buf (current-buffer)))
-      (run-with-timer 2.0 nil
-                      (lambda ()
-                        (when (buffer-live-p buf)
-                          (with-current-buffer buf
-                            (unless elneo-room--backfilled
-                              (elneo-thread--fetch-first-page)))))))))
+  (cond
+   ((and elneo-room--refetching elneo-room--backfilled)
+    ;; A refill failed: keep the old page and retry while the budget
+    ;; lasts, as the room's failure handler does.
+    (if (< elneo-room--history-retries elneo-room-history-retries-max)
+        (progn
+          (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+          (elneo-thread--schedule-retry t))
+      (setq elneo-room--refetching nil)
+      (message "Matrix [%s] thread refetch failed: %s — current page kept; C-c C-r refetches"
+               elneo-room--profile (elneo-server--error-string event))))
+   (elneo-room--backfilled
+    (setq elneo-room--refetching nil))
+   (t
+    (setq elneo-room--refetching nil)
+    (when (< elneo-room--history-retries elneo-room-history-retries-max)
+      (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+      (elneo-thread--schedule-retry nil)))))
 
 (defun elneo-thread--on-history (profile event)
   "Render (or prepend) an `updateThreadMessages' page for PROFILE.
@@ -211,73 +255,148 @@ the requesting view by `--page-callback'."
                (end (alist-get 'end event))
                (window (get-buffer-window buffer t)))
           (with-current-buffer buffer
-            (if (not elneo-room--backfilled)
-                (elneo-thread--render-first-page root-entry entries end)
+            (if (elneo-room--page-replace-p)
+                (progn
+                  (setq elneo-room--refetching nil)
+                  (elneo-thread--render-first-page root-entry entries end))
               (setq elneo-room--loading-older nil)
-              (elneo-room--prepend-older-page entries end window)
-              ;; A jump in progress re-checks after every older page,
-              ;; as in the room's history handler.
-              (when elneo-room--jump-target
-                (elneo-room--jump-drive)))))))))
+              (elneo-room--prepend-older-page entries end window))))))))
 
 (defun elneo-thread--render-first-page (root-entry entries end)
   "Full render: header, pinned root quote, ENTRIES, input area.
 The reader's position and draft follow the room render's contract.
 A never-loaded root leaves a dim placeholder line — the replies
-below still read."
+below still read.  A render error restores the previous page and
+state, as the room's renderer does."
   (let* ((window (get-buffer-window (current-buffer) t))
          (live-draft (elneo-room--draft-text))
          (draft (if (> (length live-draft) 0)
                     live-draft
                   elneo-room--pending-draft))
-         (draft-offset (and elneo-room--backfilled
-                            (>= (point) (elneo-room--input-beg-pos))
-                            (- (point) (elneo-room--input-beg-pos)))))
-    (let ((inhibit-read-only t))
-      (erase-buffer))
-    (setq elneo-room--seen (make-hash-table :test 'equal))
-    (when (hash-table-p elneo-room--reactions)
-      (clrhash elneo-room--reactions))
-    (setq elneo-room--jump-target nil
-          elneo-room--jump-pages 0)
-    (elneo-room--header (elneo-room-get elneo-room--profile
-                                        elneo-room--room-id))
-    (goto-char (point-max))
-    ;; A fetched root refreshes the static copy (replies above quote
-    ;; it in full); a rootless page keeps the one the buffer already
-    ;; holds — the root can sit beyond the homeserver backfill horizon
-    ;; after a daemon restart.  Preserve alone is not enough: the
-    ;; consumers below (the seen registration, the pinned quote) must
-    ;; render the MERGED value, or a rootless page still shows the
-    ;; placeholder while the root sits uselessly in a variable.
-    (setq elneo-thread--root-entry
-          (or root-entry elneo-thread--root-entry)
-          root-entry elneo-thread--root-entry)
-    ;; The pinned root joins the seen table: `r' on the quote starts a
-    ;; genuine in-thread reply to the root, and fetched replies naming
-    ;; the root quote it in full (not the degraded "older message").
-    ;; append-messages never renders the root itself — the root carries
-    ;; no thread relation, so it cannot be a page entry — and the
-    ;; table's dedup is therefore unaffected.
-    (when (and root-entry (plist-get root-entry :event-id))
-      (puthash (plist-get root-entry :event-id) root-entry elneo-room--seen))
-    (elneo-thread--insert-root root-entry)
-    ;; Pagination prepends below the pinned root, not at the top of
-    ;; the buffer: the root stays first (`elneo-room--prepend-point',
-    ;; insertion-type nil — each page lands before the fresh marker).
-    (setq elneo-room--prepend-point (copy-marker (point)))
-    (elneo-room--append-messages entries)
-    (setq elneo-room--backfilled t
-          elneo-room--end-token end
-          elneo-room--history-retries 0
-          elneo-room--last-event-id
-          (and entries (plist-get (car (last entries)) :event-id)))
-    (setq elneo-room--pending-draft nil)
-    (elneo-room--reset-input-area draft)
-    (elneo-room--show-end window)
-    (when (and draft-offset window (eq window (selected-window)))
-      (goto-char (min (point-max)
-                      (+ (elneo-room--input-beg-pos) draft-offset))))))
+         (places (elneo-room--reader-places))
+         (prev-buffer (when elneo-room--backfilled (buffer-string)))
+         (prev-input-offset
+          (and elneo-room--backfilled
+               (elneo-room--input-area-p)
+               (- (marker-position elneo-room--input-beg) (point-min))))
+         (prev-append-offset
+          (and elneo-room--backfilled
+               (markerp elneo-room--append-point)
+               (eq (marker-buffer elneo-room--append-point) (current-buffer))
+               (marker-position elneo-room--append-point)
+               (- (marker-position elneo-room--append-point) (point-min))))
+         (prev-prepend-offset
+          (and elneo-room--backfilled
+               (markerp elneo-room--prepend-point)
+               (eq (marker-buffer elneo-room--prepend-point) (current-buffer))
+               (marker-position elneo-room--prepend-point)
+               (- (marker-position elneo-room--prepend-point) (point-min))))
+         (prev-backfilled elneo-room--backfilled)
+         (prev-end-token elneo-room--end-token)
+         (prev-last-event-id elneo-room--last-event-id)
+         (prev-history-retries elneo-room--history-retries)
+         (prev-seen elneo-room--seen)
+         (prev-reactions (and (hash-table-p elneo-room--reactions)
+                              (copy-hash-table elneo-room--reactions)))
+         (prev-root-entry elneo-thread--root-entry))
+    (condition-case err
+        (progn
+          (let ((inhibit-read-only t))
+            (erase-buffer))
+          (setq elneo-room--seen (make-hash-table :test 'equal))
+          (when (hash-table-p elneo-room--reactions)
+            (clrhash elneo-room--reactions))
+          (setq elneo-room--jump-target nil
+                elneo-room--jump-pages 0)
+          (elneo-room--header (elneo-room-get elneo-room--profile
+                                              elneo-room--room-id))
+          (goto-char (point-max))
+          ;; A fetched root refreshes the static copy (replies above quote
+          ;; it in full); a rootless page keeps the one the buffer already
+          ;; holds — the root can sit beyond the homeserver backfill horizon
+          ;; after a daemon restart.  Preserve alone is not enough: the
+          ;; consumers below (the seen registration, the pinned quote) must
+          ;; render the MERGED value, or a rootless page still shows the
+          ;; placeholder while the root sits uselessly in a variable.
+          (setq elneo-thread--root-entry
+                (or root-entry elneo-thread--root-entry)
+                root-entry elneo-thread--root-entry)
+          ;; The pinned root joins the seen table: `r' on the quote starts a
+          ;; genuine in-thread reply to the root, and fetched replies naming
+          ;; the root quote it in full (not the degraded "older message").
+          ;; append-messages never renders the root itself — the root carries
+          ;; no thread relation, so it cannot be a page entry — and the
+          ;; table's dedup is therefore unaffected.
+          (when (and root-entry (plist-get root-entry :event-id))
+            (puthash (plist-get root-entry :event-id) root-entry elneo-room--seen))
+          (elneo-thread--insert-root root-entry)
+          ;; Pagination prepends below the pinned root, not at the top of
+          ;; the buffer: the root stays first (`elneo-room--prepend-point',
+          ;; insertion-type nil — each page lands before the fresh marker).
+          (setq elneo-room--prepend-point (copy-marker (point)))
+          (elneo-room--append-messages entries)
+          (setq elneo-room--backfilled t
+                elneo-room--end-token end
+                elneo-room--history-retries 0
+                elneo-room--notice nil
+                elneo-room--last-event-id
+                (and entries (plist-get (car (last entries)) :event-id)))
+          (setq elneo-room--pending-draft nil)
+          (elneo-room--reset-input-area draft)
+          (elneo-room--show-end window))
+      (error
+       (if prev-backfilled
+           (progn
+             (let ((inhibit-read-only t))
+               (erase-buffer)
+               (insert (or prev-buffer "")))
+             (setq elneo-room--backfilled prev-backfilled
+                   elneo-room--end-token prev-end-token
+                   elneo-room--last-event-id prev-last-event-id
+                   elneo-room--history-retries prev-history-retries
+                   elneo-room--seen prev-seen
+                   elneo-room--reactions prev-reactions
+                   elneo-room--pending-draft nil
+                   elneo-thread--root-entry prev-root-entry)
+             (when prev-input-offset
+               (setq elneo-room--input-beg
+                     (copy-marker (+ (point-min) prev-input-offset) nil))
+               (when prev-append-offset
+                 (setq elneo-room--append-point
+                       (copy-marker (+ (point-min) prev-append-offset) t))))
+             (when prev-prepend-offset
+               (setq elneo-room--prepend-point
+                     (copy-marker (+ (point-min) prev-prepend-offset))))
+             (elneo-room--set-notice
+              (format "Thread history render failed: %s" err))
+             (unless (elneo-room--input-area-p)
+               (elneo-room--reset-input-area draft)))
+         ;; Never filled: show a thread failure line, not a room header
+         ;; or a draft area; reopening the view retries the fetch.
+         (let ((inhibit-read-only t))
+           (erase-buffer)
+           (insert (propertize
+                    (format "Thread history render failed: %s — reopen to retry\n"
+                            err)
+                    'face 'error)))
+         (setq elneo-room--backfilled nil
+               elneo-room--end-token nil
+               elneo-room--last-event-id nil
+               elneo-room--history-retries prev-history-retries
+               elneo-room--notice nil
+               elneo-room--seen prev-seen
+               elneo-room--reactions prev-reactions
+               elneo-room--pending-draft nil
+               elneo-thread--root-entry prev-root-entry)
+         (when (markerp elneo-room--input-beg)
+           (set-marker elneo-room--input-beg nil))
+         (when (markerp elneo-room--append-point)
+           (set-marker elneo-room--append-point nil))
+         (when (markerp elneo-room--prepend-point)
+           (set-marker elneo-room--prepend-point nil)))
+       (message "Matrix [%s] thread history render failed: %s"
+                elneo-room--profile err)))
+    (elneo-room--restore-reader-places places)))
 
 (defun elneo-thread--insert-root (root)
   "Pin the thread's ROOT (a message plist) as a quote at the view's top.
@@ -297,19 +416,18 @@ placeholder (never registered: there is no id to reply to)."
     (insert (propertize (make-string 42 ?─) 'face 'shadow) "\n")
     (if root
         (let ((msg (copy-sequence root))
-              (start (point)))
+              (start (point))
+              (layout (elneo-room--layout-classic)))
           (plist-put msg :reply-to nil)
           (plist-put msg :thread-root nil)
-          (elneo-room--insert-message msg)
+          (let ((body-anchor (elneo-room--insert-message msg layout)))
+            (elneo-room--stamp-message-block
+             id (plist-get msg :ts) msg start body-anchor))
           (elneo-room--tint-thread
            start (point)
            (when elneo-room-thread-colors
              ;; this view IS one thread; tint the pinned quote its hue
-             (elneo-room--thread-tint-face elneo-room--thread-root)))
-          (save-excursion
-            (put-text-property (line-beginning-position 0)
-                               (line-end-position 0)
-                               'elneo-room-event-id id)))
+             (elneo-room--thread-tint-face elneo-room--thread-root))))
       (insert (propertize "[thread root unavailable — replies follow]"
                           'face 'shadow) "\n"))
     (insert (propertize (make-string 42 ?─) 'face 'shadow) "\n")))
@@ -358,9 +476,9 @@ consumer handles room buffers, this one never calls it."
         (when (and elneo-room--backfilled
                    (hash-table-p elneo-room--reactions)
                    (gethash event-id elneo-room--seen))
-          (puthash event-id entries elneo-room--reactions)
-          (when-let* ((pos (elneo-room--find-event event-id)))
-            (elneo-room--replace-reaction-line pos event-id entries)))))))
+          (elneo-room--record-reactions event-id entries)
+          (when (elneo-room--msg-block-bounds event-id)
+            (elneo-room--replace-reaction-line event-id entries)))))))
 
 (defun elneo-thread--on-edited (upd)
   "Edited-update hook: re-render the edited reply inside thread views."

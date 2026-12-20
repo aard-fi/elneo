@@ -891,5 +891,210 @@
       (mx-check "resting: auto, wide frame -> wide"
                 (elneo-room-bar--resting-state) 'wide)))
 
+  ;; --- auto-expand: wide while the bar's window is selected ---
+  ;; The recorded toggle-state calls show the shape each selection
+  ;; asks for; --window-in-frame is stubbed so batch's single window
+  ;; can play both roles.  The handler only acts on a window switch,
+  ;; so every round first pretends the last command ran elsewhere.
+
+  (unwind-protect
+      (let ((calls nil))
+        (cl-letf (((symbol-function 'elneo-room-bar-toggle-state)
+                   (lambda (&optional state) (push (or state 'none) calls))))
+          (cl-labels
+              ((select (bar)
+                 (setq elneo-room-bar--last-selected-window 'previous-window)
+                 (cl-letf (((symbol-function 'elneo-room-bar--window-in-frame)
+                            (lambda (&optional _frame) bar)))
+                   (elneo-room-bar--on-selection-change))))
+            ;; Off (the default): selection changes nothing.
+            (let ((elneo-room-bar-auto-expand nil))
+              (select (selected-window))
+              (mx-check "auto-expand: off, no shape calls" calls nil))
+            (elneo-room-bar--ensure)
+            (let ((elneo-room-bar-auto-expand t))
+              ;; The stubbed toggle leaves the state untouched, so each
+              ;; round starts by putting the bar in the other shape.
+              (with-current-buffer elneo-room-bar--buffer
+                (setq elneo-room-bar--state 'rail))
+              (select (selected-window))
+              (mx-check "auto-expand: the bar selected widens"
+                        calls '(wide))
+              (setq calls nil)
+              (with-current-buffer elneo-room-bar--buffer
+                (setq elneo-room-bar--state 'wide))
+              (select 'other-window)
+              (mx-check "auto-expand: another window selected folds"
+                        calls '(rail))
+              (setq calls nil)
+              ;; Repeated selections in the same shape must not redraw.
+              (with-current-buffer elneo-room-bar--buffer
+                (setq elneo-room-bar--state 'wide))
+              (select (selected-window))
+              (mx-check "auto-expand: a repeat in the same shape is a no-op"
+                        calls nil)
+              (setq calls nil)
+              ;; Same window, new shape: a manual toggle must survive
+              ;; the next command.
+              (with-current-buffer elneo-room-bar--buffer
+                (setq elneo-room-bar--state 'rail))
+              (cl-letf (((symbol-function 'elneo-room-bar--window-in-frame)
+                         (lambda (&optional _frame) (selected-window))))
+                (elneo-room-bar--on-selection-change))
+              (mx-check "auto-expand: a manual shape survives the next command"
+                        calls nil)
+              (setq calls nil)
+              ;; A minibuffer prompt is not a move to another window.
+              (cl-letf (((symbol-function 'active-minibuffer-window)
+                         (lambda () t)))
+                (select 'other-window))
+              (mx-check "auto-expand: a minibuffer prompt is ignored"
+                        calls nil)
+              (setq calls nil)
+              ;; A bar not shown on the selected frame is left alone.
+              (select nil)
+              (mx-check "auto-expand: a hidden bar is left alone" calls nil)
+              (setq calls nil)
+              (elneo-room-bar-toggle-auto-expand nil)
+              (select (selected-window))
+              (mx-check "auto-expand: the command toggles the setting off"
+                        (and (null calls) (null elneo-room-bar-auto-expand))
+                        t)))))
+    (when (get-buffer "*Matrix Rooms*")
+      (kill-buffer "*Matrix Rooms*")))
+
+  ;; The dispatcher compares the selected window and moves the bar's
+  ;; state — with the real `toggle-state', no stub.
+  (unwind-protect
+      (let ((elneo-room-bar-auto-expand t))
+        (elneo-room-bar--ensure)
+        (with-current-buffer elneo-room-bar--buffer
+          (setq elneo-room-bar--state 'rail))
+        (setq elneo-room-bar--last-selected-window 'previous-window)
+        ;; The real toggle-state consults --window-in-frame again while
+        ;; re-displaying; with batch's stub below it would find the sole
+        ;; ordinary window and try to delete it.
+        (cl-letf (((symbol-function 'elneo-room-bar--window-in-frame)
+                   (lambda (&optional _frame) (selected-window)))
+                  ((symbol-function 'visible-frame-list) (lambda () nil)))
+          (elneo-room-bar--on-selection-change))
+        (with-current-buffer elneo-room-bar--buffer
+          (mx-check "auto-expand: dispatch moves the shape"
+                    elneo-room-bar--state 'wide)))
+    (when (get-buffer "*Matrix Rooms*")
+      (kill-buffer "*Matrix Rooms*")))
+
+  ;; Toggling the shape from inside the bar keeps you in the bar: the
+  ;; redisplay deletes the selected bar window, which would otherwise
+  ;; hand the selection to the main area.
+  (unwind-protect
+      (progn
+        (elneo-room-bar--ensure)
+        (select-window (elneo-room-bar--display-buffer))
+        (mx-check "display: the bar window records its shape"
+                  (window-parameter (elneo-room-bar--window-in-frame)
+                                    'elneo-room-bar-shape)
+                  'wide)
+        (elneo-room-bar-toggle-state 'wide)
+        (mx-check "toggle: the bar stays selected through the redisplay"
+                  (eq (window-buffer (selected-window))
+                      elneo-room-bar--buffer)
+                  t)
+        (elneo-room-bar-toggle-state 'rail)
+        (mx-check "toggle: still selected after folding"
+                  (eq (window-buffer (selected-window))
+                      elneo-room-bar--buffer)
+                  t)
+        (mx-check "toggle: the folded window records its shape"
+                  (window-parameter (elneo-room-bar--window-in-frame)
+                                    'elneo-room-bar-shape)
+                  'rail))
+    (let ((w (and (buffer-live-p elneo-room-bar--buffer)
+                  (get-buffer-window elneo-room-bar--buffer))))
+      (when w (delete-window w)))
+    (when (get-buffer "*Matrix Rooms*")
+      (kill-buffer "*Matrix Rooms*")))
+
+  ;; No bar buffer, the dispatcher creates none.
+  (let ((elneo-room-bar-auto-expand t)
+        (elneo-room-bar--last-selected-window 'previous-window))
+    (cl-letf (((symbol-function 'elneo-room-bar--window-in-frame)
+               (lambda (&optional _frame) 'other-window)))
+      (elneo-room-bar--on-selection-change))
+    (mx-check "auto-expand: no bar, none is spawned"
+              (buffer-live-p elneo-room-bar--buffer) nil))
+
+  ;; Shape sync: a window configuration switcher restores saved
+  ;; geometry, so a visible bar window whose recorded shape no longer
+  ;; matches the shared buffer's shape is rebuilt at the current one.
+  (let ((buf (generate-new-buffer " *mx-bar-sync*"))
+        (toggled nil)
+        (param 'wide))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf (setq elneo-room-bar--state 'rail))
+          (let ((elneo-room-bar--buffer buf)
+                (touch-screen-current-tool nil)
+                (track-mouse nil))
+            (cl-letf (((symbol-function 'get-buffer-window-list)
+                       (lambda (&rest _) '(bar-window)))
+                      ((symbol-function 'window-parameter)
+                       (lambda (&optional _window _param) param))
+                      ((symbol-function 'elneo-room-bar-toggle-state)
+                       (lambda (&optional state)
+                         (setq toggled (or state 'none)))))
+              (elneo-room-bar--sync-visible)
+              (mx-check "sync: a restored wide window folds back to rail"
+                        toggled 'rail)
+              (setq toggled nil param 'rail)
+              (elneo-room-bar--sync-visible)
+              (mx-check "sync: a window in the right shape is left alone"
+                        toggled nil)
+              (with-current-buffer buf (setq elneo-room-bar--state 'wide))
+              (setq param nil)
+              (elneo-room-bar--sync-visible)
+              (mx-check "sync: a restored window without a shape widens"
+                        toggled 'wide)
+              (setq toggled nil param 'rail)
+              (elneo-room-bar--sync-visible)
+              (mx-check "sync: a restored rail window widens"
+                        toggled 'wide)
+              (setq toggled nil param nil)
+              (let ((touch-screen-current-tool '(1 bar-window)))
+                (elneo-room-bar--sync-visible))
+              (mx-check "sync: an active touch defers the rebuild"
+                        toggled nil)
+              (let ((track-mouse 'dragging))
+                (elneo-room-bar--sync-visible))
+              (mx-check "sync: an active window drag defers the rebuild"
+                        toggled nil))))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+
+  ;; The shape parameter must survive the WRITABLE window-state saves
+  ;; eyebrowse takes, or every restored window gets rebuilt.
+  (mx-check "sync: the shape parameter is persisted in window states"
+            (assq 'elneo-room-bar-shape window-persistent-parameters)
+            '(elneo-room-bar-shape . writable))
+  (let* ((buf (generate-new-buffer " *mx-bar-state*"))
+         (window (selected-window))
+         (original (window-buffer window)))
+    (unwind-protect
+        (progn
+          (set-window-buffer window buf)
+          (set-window-parameter window 'elneo-room-bar-shape 'rail)
+          (let ((state (window-state-get window t)))
+            (mx-check "sync: a window state records the bar shape"
+                      (cdr (assq 'elneo-room-bar-shape
+                                 (alist-get 'parameters state)))
+                      'rail)
+            (set-window-parameter window 'elneo-room-bar-shape nil)
+            (window-state-put state window)
+            (mx-check "sync: restoring a window state keeps the shape"
+                      (window-parameter window 'elneo-room-bar-shape)
+                      'rail)))
+      (when (eq (window-buffer window) buf)
+        (set-window-buffer window original))
+      (kill-buffer buf)))
+
   (message "results: %d passed, %d failed" pass fail)
   (kill-emacs (if (zerop fail) 0 1)))

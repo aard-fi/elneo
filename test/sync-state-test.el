@@ -582,7 +582,7 @@ delays; returns the captured delays."
                            (cons '@error "boom")))
             (mx-check "retry: the cap arms nothing further"
                       mx--retry-timer-fn nil)
-            ;; A filled view does not retry a refetch failure.
+            ;; A filled view does not retry an older-page failure.
             (setq elneo-room--backfilled t
                   elneo-room--history-retries 0)
             (funcall (car mx--retry-callbacks) "t"
@@ -590,6 +590,35 @@ delays; returns the captured delays."
                            (cons '@error "boom")))
             (mx-check "retry: a filled view arms no retry timer"
                       mx--retry-timer-fn nil)
+            ;; A failed refill keeps its page and retries too.
+            (setq mx--retry-timer-fn nil
+                  elneo-room--backfilled t
+                  elneo-room--refetching t
+                  elneo-room--history-retries 0)
+            (funcall (car mx--retry-callbacks) "t"
+                     (list (cons '@req 6) (cons '@ok nil)
+                           (cons '@error "boom")))
+            (mx-check "retry: a failed refill keeps its latch and arms a timer"
+                      (list (and mx--retry-timer-fn t)
+                            elneo-room--backfilled
+                            elneo-room--refetching
+                            elneo-room--history-retries)
+                      (list t t t 1))
+            (let ((fetches (length mx--retry-fetches)))
+              (funcall mx--retry-timer-fn)
+              (mx-check "retry: the refill timer re-runs the backfill"
+                        (length mx--retry-fetches) (1+ fetches)))
+            ;; Exhausted: the latch clears, the old page stays, no timer.
+            (setq mx--retry-timer-fn nil
+                  elneo-room--history-retries elneo-room-history-retries-max)
+            (funcall (car mx--retry-callbacks) "t"
+                     (list (cons '@req 7) (cons '@ok nil)
+                           (cons '@error "boom")))
+            (mx-check "retry: an exhausted refill clears the latch"
+                      (list mx--retry-timer-fn
+                            elneo-room--refetching
+                            elneo-room--backfilled)
+                      (list nil nil t))
             ;; Success pages take the registry-routed path through
             ;; the same callback: the fresh render completes.
             (setq elneo-room--backfilled nil)
@@ -606,6 +635,149 @@ delays; returns the captured delays."
                       elneo-room--history-retries 0)
             (mx-check "retry: the success stored the end token"
                       elneo-room--end-token "tokR"))))
+    (kill-buffer buf)
+    (remhash (cons "t" "!room") elneo-room--buffers)))
+
+;; --- walking a refill's retry chain to the end clears the latch ---
+
+(let ((buf (generate-new-buffer " *history-refill-chain*")))
+  (unwind-protect
+      (progn
+        (with-current-buffer buf
+          (elneo-room-mode)
+          (setq elneo-room--profile "t"
+                elneo-room--room-id "!room"
+                elneo-room--backfilled t
+                elneo-room--refetching t
+                elneo-room--history-retries 0
+                elneo-room--seen (make-hash-table :test 'equal)
+                elneo-room--reactions (make-hash-table :test 'equal)
+                elneo-room--receipts (make-hash-table :test 'equal))
+          (puthash (cons "t" "!room") buf elneo-room--buffers))
+        (with-current-buffer buf
+          (let ((fetches 0) callback timer)
+            (cl-letf (((symbol-function 'elneo-room-messages)
+                       (lambda (_p _r _l _f cb)
+                         (setq fetches (1+ fetches)
+                               callback cb)))
+                      ((symbol-function 'elneo-server-live-p)
+                       (lambda (_p) t))
+                      ((symbol-function 'run-with-timer)
+                       (lambda (_secs _rep fn &rest _)
+                         (setq timer fn) :timer)))
+              (elneo-room--history-failed
+               (list (cons '@req 1) (cons '@ok nil) (cons '@error "boom")))
+              (let ((rounds 0))
+                (while (and timer (< rounds 10))
+                  (cl-incf rounds)
+                  (funcall timer)
+                  (setq timer nil)
+                  (when callback
+                    (funcall callback "t"
+                             (list (cons '@ok nil) (cons '@error "boom")))))
+                (mx-check "refill retry: the chain ends and clears the latch"
+                          (list (and timer t)
+                                elneo-room--refetching
+                                elneo-room--backfilled
+                                elneo-room--history-retries
+                                fetches)
+                          (list nil nil t
+                                elneo-room-history-retries-max
+                                elneo-room-history-retries-max)))))))
+    (kill-buffer buf)
+    (remhash (cons "t" "!room") elneo-room--buffers)))
+
+;; --- walking an unfilled retry chain reaches the exhausted branch ---
+
+(let ((buf (generate-new-buffer " *history-unfilled-chain*")))
+  (unwind-protect
+      (progn
+        (with-current-buffer buf
+          (elneo-room-mode)
+          (setq elneo-room--profile "t"
+                elneo-room--room-id "!room"
+                elneo-room--backfilled nil
+                elneo-room--history-retries 0
+                elneo-room--pending-jump-event-id "$parent"
+                elneo-room--seen (make-hash-table :test 'equal)
+                elneo-room--reactions (make-hash-table :test 'equal)
+                elneo-room--receipts (make-hash-table :test 'equal))
+          (puthash (cons "t" "!room") buf elneo-room--buffers))
+        (with-current-buffer buf
+          (let ((fetches 0) callback timer)
+            (cl-letf (((symbol-function 'elneo-room-get)
+                       (lambda (_p _r)
+                         (list :display-name "N" :room-id "!room")))
+                      ((symbol-function 'elneo-room-messages)
+                       (lambda (_p _r _l _f cb)
+                         (setq fetches (1+ fetches)
+                               callback cb)))
+                      ((symbol-function 'elneo-server-live-p)
+                       (lambda (_p) t))
+                      ((symbol-function 'run-with-timer)
+                       (lambda (_secs _rep fn &rest _)
+                         (setq timer fn) :timer)))
+              (elneo-room--history-failed
+               (list (cons '@req 1) (cons '@ok nil) (cons '@error "boom")))
+              (let ((rounds 0))
+                (while (and timer (< rounds 10))
+                  (cl-incf rounds)
+                  (funcall timer)
+                  (setq timer nil)
+                  (when callback
+                    (funcall callback "t"
+                             (list (cons '@ok nil) (cons '@error "boom")))))
+                (mx-check "unfilled retry: the chain reaches the exhausted branch"
+                          (list (and timer t)
+                                elneo-room--history-retries
+                                fetches
+                                elneo-room--pending-jump-event-id)
+                          (list nil
+                                elneo-room-history-retries-max
+                                elneo-room-history-retries-max
+                                nil)))))))
+    (kill-buffer buf)
+    (remhash (cons "t" "!room") elneo-room--buffers)))
+
+;; --- a refill retry timer with the daemon down clears the latch ---
+
+(let ((buf (generate-new-buffer " *history-refill-down*")))
+  (unwind-protect
+      (progn
+        (with-current-buffer buf
+          (elneo-room-mode)
+          (setq elneo-room--profile "t"
+                elneo-room--room-id "!room"
+                elneo-room--backfilled t
+                elneo-room--refetching t
+                elneo-room--history-retries 0
+                elneo-room--seen (make-hash-table :test 'equal)
+                elneo-room--reactions (make-hash-table :test 'equal)
+                elneo-room--receipts (make-hash-table :test 'equal))
+          (puthash (cons "t" "!room") buf elneo-room--buffers))
+        (with-current-buffer buf
+          (let ((fetches 0) timer (stop-msg nil))
+            (cl-letf (((symbol-function 'elneo-room-messages)
+                       (lambda (&rest _) (setq fetches (1+ fetches))))
+                      ((symbol-function 'elneo-server-live-p)
+                       (lambda (_p) nil))
+                      ((symbol-function 'run-with-timer)
+                       (lambda (_secs _rep fn &rest _)
+                         (setq timer fn) :timer)))
+              (elneo-room--history-failed
+               (list (cons '@req 1) (cons '@ok nil) (cons '@error "boom")))
+              (cl-letf (((symbol-function 'message)
+                         (lambda (fmt &rest args)
+                           (setq stop-msg (apply #'format fmt args)))))
+                (funcall timer))
+              (mx-check "a down-daemon refill retry clears the latch"
+                        (list elneo-room--refetching
+                              elneo-room--backfilled
+                              fetches
+                              (and (string-search "current page kept"
+                                                  (or stop-msg ""))
+                                   t))
+                        (list nil t 0 t))))))
     (kill-buffer buf)
     (remhash (cons "t" "!room") elneo-room--buffers)))
 
@@ -662,8 +834,9 @@ delays; returns the captured delays."
                        (lambda (_p _r _l _f _cb)
                          (setq mxd t))))
               (elneo-room-refetch)
-              (mx-check "notice: refetch resets the backfill latch"
-                        elneo-room--backfilled nil)
+              (mx-check "notice: refetch keeps the page, marks it replacing"
+                        (list elneo-room--backfilled elneo-room--refetching)
+                        (list t t))
               (mx-check "notice: refetch issues the fetch" mxd t))))
         )
     (kill-buffer buf)
