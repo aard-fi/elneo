@@ -3834,10 +3834,12 @@ value set in your init is replaced for this session only."
     (elneo-room--mark-history-readonly)
     (elneo-room--update-draft-placeholder)))
 
-(defun elneo-room--in-input-p ()
-  "Non-nil when point is in the writable draft area (or no history yet)."
+(defun elneo-room--in-input-p (&optional pos)
+  "Non-nil when POS (default point) is in the writable draft area.
+Also true when no history has rendered yet: there is no history to
+protect a bare key from."
   (or (not elneo-room--backfilled)
-      (>= (point) (elneo-room--input-beg-pos))))
+      (>= (or pos (point)) (elneo-room--input-beg-pos))))
 
 ;; The declaration inside the macro only takes effect once this file
 ;; is loaded; the autoloaded copy pins the property at startup so
@@ -5478,11 +5480,11 @@ message."
           ;; the last real id; the ack swap sets the real one.
           (elneo-room--append-messages (list msg))
           (setq elneo-room--last-event-id last))))
-    ;; The user just typed this; the view follows it to the end like a
-    ;; live echo does.
+    ;; The user just typed this; the view follows it to the end even
+    ;; under `keep' (this is not an arrival).
     (let ((window (get-buffer-window (current-buffer) t)))
       (when window
-        (elneo-room--show-end window 'keep-point)))))
+        (elneo-room--show-end window 'keep-point t)))))
 
 (defun elneo-room--send-ack-callback (edit-to body)
   "Return the `updateSendResult' callback for a text send.
@@ -6078,40 +6080,69 @@ scroll that last (writable) line out of the window again."
   (with-selected-window window
     (pos-visible-in-window-p (point-max))))
 
-(defun elneo-room--show-end (&optional window keep-point)
+(defcustom elneo-room-point-on-new-message 'draft
+  "What point on a message does when a new message arrives in view.
+A message arrives in view when the room's window shows its end.
+Point in the draft is not affected by this option: it stays where
+it is, and the window scrolls to show the new message.
+Point on a message:
+`draft': moves to the end of the draft, and the window scrolls to
+show the new message.
+`keep': stays on that message, and the window does not scroll.
+`keep' also applies to full re-renders and own-echo re-renders: a
+point on a message anchors the view rather than moving to the end.
+An arrival left unshown does not advance the read mark."
+  :group 'elneo-room
+  :type '(choice (const :tag "Move to the draft" draft)
+                 (const :tag "Stay on its message" keep)))
+
+(defun elneo-room--show-end (&optional window keep-point force)
   "Scroll WINDOW (default: this buffer's window) to the end.
 Point goes to the end of the draft unless KEEP-POINT is non-nil
-and the point already sits in the draft area.  The in-draft test
-must run BEFORE any repositioning: for the selected window the
-window's point is the buffer's point, so testing after a
-`goto-char' would always pass and the cursor would jump to the
-end on every live append."
-  (let ((window (or window (get-buffer-window (current-buffer) t))))
-    ;; Decide from the point's current position, then move.
-    (unless (and keep-point (>= (point) (elneo-room--input-beg-pos)))
-      (goto-char (point-max)))
-    (when window
-      ;; A non-selected window has its own point; keep that one too
-      ;; when it is already in the draft area.
-      (unless (and keep-point
-                   (>= (window-point window) (elneo-room--input-beg-pos)))
-        (set-window-point window (point-max)))
-      (let ((start (elneo-room--end-start window)))
-        (set-window-start window start)
-        ;; Wrapped history lines make the logical-line count in
-        ;; `elneo-room--end-start' underestimate the real (visual)
-        ;; window height: walk the start forward until the buffer end
-        ;; — the draft — is actually on screen.
-        (save-excursion
-          (while (and (< start (point-max))
-                      (not (pos-visible-in-window-p (point-max) window)))
-            (goto-char start)
-            (forward-line 1)
-            (if (<= (point) start)
-                ;; Cannot advance (last line): bail out rather than spin.
-                (setq start (point-max))
-              (setq start (point))
-              (set-window-start window start))))))))
+and the window's point already sits in the draft area.  Under
+`elneo-room-point-on-new-message' `keep', a window whose point is
+on a message is left alone — point and window-start stay where they
+are — and nil is returned.  Non-nil means the end was shown.
+
+FORCE non-nil bypasses the `keep' gate: the caller has already
+decided the view follows — an own send, or a re-render whose
+pre-render state was at the end.  The option must not be re-derived
+from a post-render window point, which no longer has the reader's
+pre-render position.
+
+For a window that is not selected its own point decides; the
+buffer's point belongs to the selected window and must not be
+teleported when another window follows an arrival.  The in-draft
+test has to run before any repositioning: for the selected window
+the window's point is the buffer's point, so testing after a move
+would always pass."
+  (let* ((window (or window (get-buffer-window (current-buffer) t)))
+         (pos (if window (window-point window) (point))))
+    (unless (and (not force)
+                 (eq elneo-room-point-on-new-message 'keep)
+                 (not (elneo-room--in-input-p pos)))
+      (unless (and keep-point (elneo-room--in-input-p pos))
+        (if window
+            (set-window-point window (point-max))
+          (goto-char (point-max))))
+      (when window
+        (let ((start (elneo-room--end-start window)))
+          (set-window-start window start)
+          ;; Wrapped history lines make the logical-line count in
+          ;; `elneo-room--end-start' underestimate the real (visual)
+          ;; window height: walk the start forward until the buffer end
+          ;; — the draft — is actually on screen.
+          (save-excursion
+            (while (and (< start (point-max))
+                        (not (pos-visible-in-window-p (point-max) window)))
+              (goto-char start)
+              (forward-line 1)
+              (if (<= (point) start)
+                  ;; Cannot advance (last line): bail out rather than spin.
+                  (setq start (point-max))
+                (setq start (point))
+                (set-window-start window start))))))
+      t)))
 
 (defun elneo-room--place-at (pos)
   "Where POS is, in terms that survive a re-render, or nil.
@@ -6201,7 +6232,7 @@ Returns WINDOW when it anchored, nil when it fell back."
           (set-window-start window pos)
           (set-window-point window pos)
           window)
-      (elneo-room--show-end window)
+      (elneo-room--show-end window nil t)
       nil)))
 
 ;;; History responses
@@ -6354,13 +6385,23 @@ message or in the draft (`elneo-room--reader-places'): spontaneous
 re-renders (room keys arriving — common right after a fresh
 session's key imports) must not carry a reader off what they were
 reading, or yank a cursor out of mid-draft typing."
-  (let* ((at-end (or (null window) (elneo-room--window-at-end-p window)))
-         (anchor-id (unless at-end (elneo-room--first-visible-event-id window)))
-         (live-draft (elneo-room--draft-text))
+  (let* ((live-draft (elneo-room--draft-text))
          (draft (if (> (length live-draft) 0)
                     live-draft
                   elneo-room--pending-draft))
          (places (elneo-room--reader-places))
+         ;; Under `keep' a point on a message is not pulled to the end
+         ;; even when the window was showing the end: the re-render
+         ;; anchors on the same view instead of yanking the window.
+         (keep-message
+          (and window
+               (eq elneo-room-point-on-new-message 'keep)
+               (let ((place (cdr (assq window (cdr places)))))
+                 (and place (not (eq (car place) 'draft))))))
+         (at-end (or (null window)
+                     (and (not keep-message)
+                          (elneo-room--window-at-end-p window))))
+         (anchor-id (unless at-end (elneo-room--first-visible-event-id window)))
          anchored-window)
     (when elneo-room--keys-timer
       (cancel-timer elneo-room--keys-timer)
@@ -6408,7 +6449,9 @@ reading, or yank a cursor out of mid-draft typing."
             (setq elneo-room--pending-draft nil)
             (elneo-room--reset-input-area draft)
             (if (or at-end (null anchor-id))
-                (elneo-room--show-end window)
+                ;; The pre-render state decided the end; the window's
+                ;; post-render point is not the reader's.
+                (elneo-room--show-end window nil t)
               (setq anchored-window
                     (elneo-room--restore-anchor anchor-id window))))
         (error
@@ -6625,8 +6668,12 @@ handler narrows to its root first, then lands here."
           (with-current-buffer buffer
             (when (elneo-room--fill-echo-fields
                    event-id (gethash event-id elneo-room--seen) msg)
-              (elneo-room--replace-message
-               event-id (gethash event-id elneo-room--seen))))
+              (let ((places (and (eq elneo-room-point-on-new-message 'keep)
+                                 (elneo-room--reader-places))))
+                (elneo-room--replace-message
+                 event-id (gethash event-id elneo-room--seen))
+                (when places
+                  (elneo-room--restore-reader-places places)))))
         (with-current-buffer buffer
           (setq elneo-room--last-event-id event-id)
           (when (and (markerp elneo-room--append-point)
@@ -6635,8 +6682,11 @@ handler narrows to its root first, then lands here."
               (goto-char elneo-room--append-point)
               (elneo-room--append-messages (list msg))))
           (when was-at-end
-            (elneo-room--show-end window 'keep-point)
-            (elneo-room--maybe-mark-read window)
+            ;; Under `keep' a point on a message leaves the window
+            ;; untouched; only an actual scroll to the new end may
+            ;; advance the read receipt.
+            (when (elneo-room--show-end window 'keep-point)
+              (elneo-room--maybe-mark-read window))
             (elneo-room--fetch-media-in-window window)))))))
 
 (defun elneo-room--on-new-message (msg)
