@@ -274,6 +274,15 @@ state, as the room's renderer does."
                     live-draft
                   elneo-room--pending-draft))
          (places (elneo-room--reader-places))
+         ;; A kept message point survives a re-render anchored on the
+         ;; same view instead of being pulled to the end by show-end.
+         (anchor-id
+          (and window
+               (eq elneo-room-point-on-new-message 'keep)
+               (let ((place (cdr (assq window (cdr places)))))
+                 (and place (not (eq (car place) 'draft))
+                      (elneo-room--first-visible-event-id window)))))
+         anchored-window
          (prev-buffer (when elneo-room--backfilled (buffer-string)))
          (prev-input-offset
           (and elneo-room--backfilled
@@ -343,7 +352,12 @@ state, as the room's renderer does."
                 (and entries (plist-get (car (last entries)) :event-id)))
           (setq elneo-room--pending-draft nil)
           (elneo-room--reset-input-area draft)
-          (elneo-room--show-end window))
+          (if anchor-id
+              (setq anchored-window
+                    (elneo-room--restore-anchor anchor-id window))
+            ;; The pre-render state decided the end; the window's
+            ;; post-render point is not the reader's.
+            (elneo-room--show-end window nil t)))
       (error
        (if prev-backfilled
            (progn
@@ -396,7 +410,7 @@ state, as the room's renderer does."
            (set-marker elneo-room--prepend-point nil)))
        (message "Matrix [%s] thread history render failed: %s"
                 elneo-room--profile err)))
-    (elneo-room--restore-reader-places places)))
+    (elneo-room--restore-reader-places places anchored-window)))
 
 (defun elneo-thread--insert-root (root)
   "Pin the thread's ROOT (a message plist) as a quote at the view's top.

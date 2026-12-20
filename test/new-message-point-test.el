@@ -4,8 +4,8 @@
 ;; on a message into the draft under `elneo-room-point-on-new-message'
 ;; `draft', and leaves it, and the window, alone under `keep'.  Point in
 ;; the draft stays put and the window scrolls under either value.  Under
-;; `keep' the same choice covers own sends, own echoes, full room
-;; re-renders, non-selected windows, and the read mark.  Batch
+;; `keep' the same choice covers own sends, own echoes, full room and
+;; thread re-renders, non-selected windows, and the read mark.  Batch
 ;; Emacs never redisplays, so whether a window shows the buffer's end is
 ;; stated rather than computed.
 ;;
@@ -13,6 +13,7 @@
 
 (require 'cl-lib)
 (require 'elneo-room)
+(require 'elneo-thread)
 
 (let ((pass 0) (fail 0)
       (n 0)
@@ -279,7 +280,111 @@
                             (with-current-buffer buf
                               (> (window-start room-window) (point-min)))
                             t))
-              (delete-window other-window)))))
+              (delete-window other-window))))
+
+        ;; --- `keep': a full thread re-render anchors too ---
+        (let* ((root (list :event-id "$root" :ts 1 :sender "@a:mx.org"
+                           :is-own nil :msgtype "m.text" :body "the root"))
+               (entries (list (list :event-id "$r1" :ts 2 :sender "@b:mx.org"
+                                    :is-own nil :msgtype "m.text"
+                                    :body "reply one" :thread-root "$root")
+                              (list :event-id "$r2" :ts 3 :sender "@b:mx.org"
+                                    :is-own nil :msgtype "m.text"
+                                    :body "reply two" :thread-root "$root")))
+               (tbuf nil))
+          (unwind-protect
+              (progn
+                (delete-other-windows)
+                (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                           #'ignore)
+                          ((symbol-function 'pop-to-buffer) #'ignore))
+                  (setq tbuf (elneo-thread-open
+                              "mxtest" "!r:mxtest.org" "$root" root)))
+                (switch-to-buffer tbuf)
+                (let ((elneo-room-point-on-new-message 'keep))
+                  (elneo-thread--render-first-page root entries "tok1")
+                  (let ((first (car (elneo-room--block-bounds "$r1")))
+                        (scrolls 0))
+                    (set-window-start (selected-window) first)
+                    (goto-char (+ 2 (car (elneo-room--block-bounds "$r2"))))
+                    (let ((show-end (symbol-function 'elneo-room--show-end)))
+                      (cl-letf (((symbol-function 'elneo-room--show-end)
+                                 (lambda (&rest args)
+                                   (let ((moved (apply show-end args)))
+                                     (when moved (cl-incf scrolls))
+                                     moved))))
+                        (elneo-thread--render-first-page root entries "tok2")))
+                    (let ((id (elneo-room--event-id-enclosing (point))))
+                      (mx-check "keep: a full thread re-render keeps its message point"
+                                (list id (- (point)
+                                            (car (elneo-room--block-bounds id))))
+                                '("$r2" 2)))
+                    (mx-check "keep: a full thread re-render does not scroll"
+                              scrolls 0)
+                    (mx-check "keep: a full thread re-render keeps the window start"
+                              (window-start) first))))
+            (when (buffer-live-p tbuf)
+              (kill-buffer tbuf))))
+
+        ;; --- `keep': a thread draft point in a non-selected window ---
+        (let* ((root (list :event-id "$root" :ts 1 :sender "@a:mx.org"
+                           :is-own nil :msgtype "m.text" :body "the root"))
+               (entries (cl-loop for i from 1 to 8
+                                 collect (list
+                                          :event-id (format "$t%d" i)
+                                          :ts (+ i 1)
+                                          :sender "@b:mx.org"
+                                          :is-own nil
+                                          :msgtype "m.text"
+                                          :body (format "reply %d" i)
+                                          :thread-root "$root")))
+               (tbuf nil))
+          (unwind-protect
+              (progn
+                (delete-other-windows)
+                (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                           #'ignore)
+                          ((symbol-function 'pop-to-buffer) #'ignore))
+                  (setq tbuf (elneo-thread-open
+                              "mxtest" "!r:mxtest.org" "$root" root)))
+                (switch-to-buffer tbuf)
+                (let ((elneo-room-point-on-new-message 'keep))
+                  (elneo-thread--render-first-page root entries "tok1")
+                  (goto-char (point-max))
+                  (insert "hello")
+                  (let* ((thread-window (selected-window))
+                         (other-window (split-window)))
+                    (unwind-protect
+                        (progn
+                          (set-window-buffer other-window
+                                             (get-buffer-create "*mx-thread-other*"))
+                          (select-window other-window)
+                          (with-current-buffer tbuf
+                            (goto-char (+ (elneo-room--input-beg-pos) 2))
+                            (set-window-point thread-window (point))
+                            (set-window-start thread-window (point-min))
+                            (let ((scrolls 0)
+                                  (show-end (symbol-function 'elneo-room--show-end)))
+                              (cl-letf (((symbol-function 'elneo-room--show-end)
+                                         (lambda (&rest args)
+                                           (let ((moved (apply show-end args)))
+                                             (when moved (cl-incf scrolls))
+                                             moved))))
+                                (elneo-thread--render-first-page
+                                 root entries "tok2"))
+                              (mx-check "keep: a thread draft re-render keeps its draft point"
+                                        (elneo-room--place-at
+                                         (window-point thread-window))
+                                        '(draft . 2))
+                              (mx-check "keep: a thread draft re-render does not skip the scroll"
+                                        scrolls 1)
+                              (mx-check "keep: a thread draft re-render leaves the top"
+                                        (> (window-start thread-window)
+                                           (point-min))
+                                        t))))
+                      (delete-window other-window)))))
+            (when (buffer-live-p tbuf)
+              (kill-buffer tbuf)))))
     (when (buffer-live-p buf)
       (kill-buffer buf)))
 
