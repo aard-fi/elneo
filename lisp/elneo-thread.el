@@ -134,19 +134,26 @@ A failed response on the wire is a bare `@req' ack (`@ok' false,
 cannot be routed through the registry the way a successful page
 can; the closure that issued the fetch delivers it to the
 requesting view (`--page-failed').  Successful pages keep the
-registry-routed render path.  Arity is the pending-callback wire
-contract, `(profile event)': the profile arrives from the
-dispatcher and agrees with the buffer's buffer-local one."
-  (lambda (profile event)
-    (if (alist-get '@ok event nil nil #'equal)
-        (elneo-thread--on-history profile event)
+registry-routed render path.  A response from an earlier history
+generation is dropped: a refill or a newer request has taken over
+the view.  Arity is the pending-callback wire contract, `(profile
+event)': the profile arrives from the dispatcher and agrees with the
+buffer's buffer-local one."
+  (let ((generation (buffer-local-value 'elneo-room--history-generation
+                                        buffer)))
+    (lambda (profile event)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (elneo-thread--page-failed event))))))
+          (when (eql generation elneo-room--history-generation)
+            (if (alist-get '@ok event nil nil #'equal)
+                (elneo-thread--on-history profile event)
+              (elneo-thread--page-failed event))))))))
 
 (defun elneo-thread--fetch-first-page ()
   "Fetch the thread's newest page into this buffer."
   (let ((buf (current-buffer)))
+    (setq elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (elneo-room-thread-messages
      elneo-room--profile elneo-room--room-id elneo-room--thread-root
      elneo-thread-page-size nil (elneo-thread--page-callback buf))))

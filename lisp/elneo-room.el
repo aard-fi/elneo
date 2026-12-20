@@ -816,6 +816,7 @@ disk store, a thread view never saves one and seeds the empty pair."
   (setq-local elneo-room--backfilled nil)
   (setq-local elneo-room--media-pending (make-hash-table :test 'equal))
   (setq-local elneo-room--history-retries 0)
+  (setq-local elneo-room--history-generation 0)
   (setq-local elneo-room--older-mode 'anchor))
 
 (defun elneo-room--buffer (room)
@@ -894,6 +895,12 @@ server counts unread — see `elneo-room--advance-read-marker'.")
 
 (defvar-local elneo-room--loading-older nil
   "Buffer-local: non-nil while an older history page is in flight.")
+
+(defvar-local elneo-room--history-generation 0
+  "Buffer-local: generation of the newest history request.
+Bumped when a request goes out and when a refill invalidates the
+outstanding ones; a response callback only handles its own answer
+while the number still matches.")
 
 (defvar-local elneo-room--older-last nil
   "Buffer-local: time of the last older-page request.
@@ -1122,11 +1129,11 @@ content; invalidate so the next (re-)entry fetches fresh history."
                         (equal (buffer-local-value 'elneo-room--profile buffer)
                                profile))
                (with-current-buffer buffer
+                 (elneo-room--begin-refill)
                  (setq elneo-room--backfilled nil
                        elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
-                 (elneo-room--jump-stop)
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  ;; Receipt state is daemon-side too: the seed pass
@@ -1149,11 +1156,11 @@ content; invalidate so the next (re-)entry fetches fresh history."
                         (equal (buffer-local-value 'elneo-room--profile buffer)
                                profile))
                (with-current-buffer buffer
+                 (elneo-room--begin-refill)
                  (setq elneo-room--backfilled nil
                        elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
-                 (elneo-room--jump-stop)
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  (setq elneo-room--read-check-id nil)
@@ -5991,19 +5998,26 @@ A failed response on the wire is a bare `@req' ack (`@ok' false,
 through `--on-history''s registry lookup; the closure that issued
 the fetch delivers it to the requesting view
 (`--history-failed').  Successful pages take the registry-routed
-path.  Arity is the pending-callback wire contract, `(profile
-event)': the profile arrives from the dispatcher and agrees with
-the buffer's buffer-local one."
-  (lambda (profile event)
-    (if (alist-get '@ok event nil nil #'equal)
-        (elneo-room--on-history profile event)
+path.  A response from an earlier history generation is dropped: a
+refill or a newer request has taken over the view.  Arity is the
+pending-callback wire contract, `(profile event)': the profile
+arrives from the dispatcher and agrees with the buffer's
+buffer-local one."
+  (let ((generation (buffer-local-value 'elneo-room--history-generation
+                                        buffer)))
+    (lambda (profile event)
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (elneo-room--history-failed event))))))
+          (when (eql generation elneo-room--history-generation)
+            (if (alist-get '@ok event nil nil #'equal)
+                (elneo-room--on-history profile event)
+              (elneo-room--history-failed event))))))))
 
 (defun elneo-room--backfill (limit)
   "Fetch the newest LIMIT messages for this room and insert them."
   (let ((buf (current-buffer)))
+    (setq elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (elneo-room-messages elneo-room--profile elneo-room--room-id limit nil
                          (elneo-room--history-callback buf))))
 
@@ -6153,11 +6167,11 @@ notices (`--history-failed', the render error path) point here."
     (user-error "A thread view refetches with its room buffer"))
   (unless (and elneo-room--profile (elneo-server-live-p elneo-room--profile))
     (user-error "Matrix server not running for profile: %s" elneo-room--profile))
+  (elneo-room--begin-refill)
   (setq elneo-room--notice nil
         elneo-room--backfilled nil
         elneo-room--end-token nil
-        elneo-room--history-retries 0
-        elneo-room--loading-older nil)
+        elneo-room--history-retries 0)
   (let ((inhibit-read-only t))
     (erase-buffer))
   (elneo-room--backfill 50))
@@ -8158,6 +8172,23 @@ bounds it."
         elneo-room--jump-pages 0)
   (elneo-room--drop-jump-origin))
 
+(defun elneo-room--begin-refill ()
+  "Start a refill: drop in-flight history answers and end any jump.
+The refill replaces the pages a jump was paging through, so the jump
+does not survive it: continuing would refetch the dropped pages and
+could move point long after the reader moved on.  A pending jump ends
+quietly, leaving the reader where the refill lands.  The generation
+bump makes every answer already in flight stale."
+  (let ((jumping (or elneo-room--jump-target
+                     elneo-room--pending-jump-event-id)))
+    (elneo-room--jump-stop)
+    (setq elneo-room--pending-jump-event-id nil
+          elneo-room--loading-older nil
+          elneo-room--history-generation
+          (1+ elneo-room--history-generation))
+    (when jumping
+      (message "Matrix: search for the referenced message ended"))))
+
 (defun elneo-room-jump-to-event (profile room-id event-id &optional stay-put)
   "Open PROFILE's ROOM-ID and put point on EVENT-ID.
 The alert inbox uses this for RET-jump-to-message.  With STAY-PUT
@@ -8374,7 +8405,9 @@ it is bounded by its page counter instead."
    (t
     (setq elneo-room--loading-older t
           elneo-room--older-last (current-time)
-          elneo-room--older-mode mode)
+          elneo-room--older-mode mode
+          elneo-room--history-generation
+          (1+ elneo-room--history-generation))
     (if elneo-room--thread-root
         ;; A thread buffer pages up through its m.thread relation
         ;; pages; the callback lives in elneo-thread (lazy require —
@@ -8409,8 +8442,9 @@ nil otherwise."
                                  (lambda (buf)
                                    (when (buffer-live-p buf)
                                      (with-current-buffer buf
-                                       (setq elneo-room--keys-timer nil
-                                             elneo-room--backfilled nil)
+                                       (setq elneo-room--keys-timer nil)
+                                       (elneo-room--begin-refill)
+                                       (setq elneo-room--backfilled nil)
                                        (funcall refill))))
                                  buffer)))))
 
