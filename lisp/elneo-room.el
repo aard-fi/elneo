@@ -814,6 +814,7 @@ disk store, a thread view never saves one and seeds the empty pair."
   (setq-local elneo-room--jump-pages 0)
   (setq-local elneo-room--pending-jump-event-id nil)
   (setq-local elneo-room--backfilled nil)
+  (setq-local elneo-room--refetching nil)
   (setq-local elneo-room--media-pending (make-hash-table :test 'equal))
   (setq-local elneo-room--history-retries 0)
   (setq-local elneo-room--history-generation 0)
@@ -892,6 +893,12 @@ server counts unread — see `elneo-room--advance-read-marker'.")
 
 (defvar-local elneo-room--backfilled nil
   "Buffer-local: non-nil once the first history page has landed.")
+
+(defvar-local elneo-room--refetching nil
+  "Buffer-local: non-nil while a refill replaces the rendered page.
+The old page stays on screen and `elneo-room--backfilled' stays true
+while the request is in flight; the next history answer renders a
+fresh first page.")
 
 (defvar-local elneo-room--loading-older nil
   "Buffer-local: non-nil while an older history page is in flight.")
@@ -1130,10 +1137,12 @@ content; invalidate so the next (re-)entry fetches fresh history."
                                profile))
                (with-current-buffer buffer
                  (elneo-room--begin-refill)
-                 (setq elneo-room--backfilled nil
-                       elneo-room--end-token nil
+                 (setq elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
+                 ;; The token belonged to the replaced daemon; drop it
+                 ;; even though the old page stays visible, so a failed
+                 ;; refresh leaves no paging against the new session.
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  ;; Receipt state is daemon-side too: the seed pass
@@ -1157,10 +1166,11 @@ content; invalidate so the next (re-)entry fetches fresh history."
                                profile))
                (with-current-buffer buffer
                  (elneo-room--begin-refill)
-                 (setq elneo-room--backfilled nil
-                       elneo-room--end-token nil
+                 (setq elneo-room--end-token nil
                        elneo-room--history-retries 0
                        elneo-room--notice nil)
+                 ;; Same as the room loop: the old page's token names the
+                 ;; replaced daemon and must not page the new session.
                  (when (hash-table-p elneo-room--reactions)
                    (clrhash elneo-room--reactions))
                  (setq elneo-room--read-check-id nil)
@@ -3636,6 +3646,12 @@ one then inherits from it)."
 
 ;;; Input area
 
+(defun elneo-room--input-area-p ()
+  "Non-nil when this buffer has a live draft area."
+  (and (markerp elneo-room--input-beg)
+       (eq (marker-buffer elneo-room--input-beg) (current-buffer))
+       (marker-position elneo-room--input-beg)))
+
 (defun elneo-room--input-beg-pos ()
   "Position where the writable draft area starts.
 `point-max' while no input area exists yet."
@@ -5978,7 +5994,7 @@ command), display right where we are per
     ;; handler carries it through the :removed announcement.
     (setf (plist-get room :buffer) buffer)
     (with-current-buffer buffer
-      (if elneo-room--backfilled
+      (if (and elneo-room--backfilled (not elneo-room--refetching))
           (elneo-room--ensure-input-area)
         (elneo-room--backfill 50))
       ;; The member roster for @-mention completion: one store-backed
@@ -6021,21 +6037,31 @@ buffer-local one."
     (elneo-room-messages elneo-room--profile elneo-room--room-id limit nil
                          (elneo-room--history-callback buf))))
 
+(defun elneo-room--page-replace-p ()
+  "Non-nil when the next history page replaces the rendered page.
+True before the first page and while a refill is in flight."
+  (or (not elneo-room--backfilled)
+      elneo-room--refetching))
+
 ;;; View restore (event-id anchored)
+
+(defun elneo-room--next-message-id (pos limit)
+  "Event id of the first rendered message at or after POS, before LIMIT.
+Only ids in `elneo-room--seen' count; quote lines carry synthetic ids
+that are not messages."
+  (let ((at pos) id)
+    (while (and (< at limit) (not id))
+      (let ((here (get-text-property at 'elneo-room-msg-block)))
+        (if (and here (gethash here elneo-room--seen))
+            (setq id here)
+          (setq at (next-single-property-change
+                    at 'elneo-room-msg-block nil limit)))))
+    id))
 
 (defun elneo-room--first-visible-event-id (window)
   "Event id of the first message at or after WINDOW's start, or nil."
   (when window
-    (let ((limit (point-max)) pos)
-      (catch 'found
-        (setq pos (window-start window))
-        (while (and pos (< pos limit))
-          (let ((id (get-text-property pos 'elneo-room-event-id)))
-            (if id
-                (throw 'found id)
-              (setq pos (next-single-property-change
-                         pos 'elneo-room-event-id nil limit)))))
-        nil))))
+    (elneo-room--next-message-id (window-start window) (point-max))))
 
 (defun elneo-room--end-start (window)
   "Window-start position that puts the buffer end on screen.
@@ -6087,17 +6113,126 @@ end on every live append."
               (setq start (point))
               (set-window-start window start))))))))
 
+(defun elneo-room--place-at (pos)
+  "Where POS is, in terms that survive a re-render, or nil.
+\(draft . OFFSET) in the draft area; otherwise (EVENT-ID . OFFSET)
+from the start of the message block holding POS, or of the next
+block for a position between blocks (OFFSET is then negative)."
+  (let ((input (elneo-room--input-beg-pos)))
+    (if (and (elneo-room--input-area-p) (>= pos input))
+        (cons 'draft (- pos input))
+      (let ((id (elneo-room--next-message-id pos input)))
+        (when-let* ((bounds (and id (elneo-room--block-bounds id))))
+          (cons id (- pos (car bounds))))))))
+
+(defun elneo-room--place-pos (place)
+  "Position of PLACE (see `elneo-room--place-at') now, or nil."
+  (pcase place
+    (`(draft . ,offset)
+     (min (point-max) (+ (elneo-room--input-beg-pos) offset)))
+    (`(,id . ,offset)
+     (when-let* ((bounds (elneo-room--block-bounds id)))
+       (max (point-min) (min (+ (car bounds) offset)
+                             (max (car bounds) (1- (cdr bounds)))))))))
+
+(defun elneo-room--pos-in-view-p (pos window)
+  "Non-nil when POS lies in WINDOW's visible text."
+  (and window
+       (>= pos (window-start window))
+       (< pos (window-end window t))))
+
+(defun elneo-room--reader-places ()
+  "Places of this buffer's point and every window's, or nil.
+nil when the buffer has neither a rendered message nor a draft
+area: there is no reader to keep.  An empty room still has a draft
+area, whose cursor is a reader place like any message's.  The car
+is the buffer's place, the cdr (WINDOW . PLACE) pairs."
+  (when (or (elneo-room--input-area-p)
+            (text-property-not-all (point-min) (point-max)
+                                   'elneo-room-msg-block nil))
+    (cons (elneo-room--place-at (point))
+          (mapcar (lambda (win)
+                    (cons win (elneo-room--place-at (window-point win))))
+                  (get-buffer-window-list nil nil t)))))
+
+(defun elneo-room--restore-reader-places (places &optional anchored-window)
+  "Put point and window points back on PLACES after a re-render.
+A message that is no longer rendered — a refetch keeps only the
+newest page — falls back to the oldest one that is, the nearest to
+where the reader was.  When ANCHORED-WINDOW is non-nil, a saved
+place outside its anchored view is left alone: moving point there
+would scroll the view away from what the reader chose.  Only that
+window is anchored: other windows showing this buffer get their
+point back without a view check, and their window-start follows the
+re-render (pre-existing single-window anchoring)."
+  (when places
+    (let* ((fallback nil)
+           (fallback-done nil)
+           (fallback-pos
+            (lambda ()
+              (unless fallback-done
+                (setq fallback-done t)
+                (when-let* ((oldest (car (elneo-room--ordered-event-ids)))
+                            (bounds (elneo-room--block-bounds oldest)))
+                  (setq fallback (car bounds))))
+              fallback)))
+      (when-let* ((pos (and (car places)
+                            (or (elneo-room--place-pos (car places))
+                                (funcall fallback-pos)))))
+        (when (or (not (eq anchored-window (selected-window)))
+                  (elneo-room--pos-in-view-p pos anchored-window))
+          (goto-char pos)))
+      (pcase-dolist (`(,win . ,place) (cdr places))
+        (when-let* ((pos (and place (window-live-p win)
+                              (eq (window-buffer win) (current-buffer))
+                              (or (elneo-room--place-pos place)
+                                  (funcall fallback-pos)))))
+          (when (or (not (eq win anchored-window))
+                    (elneo-room--pos-in-view-p pos win))
+            (set-window-point win pos)))))))
+
 (defun elneo-room--restore-anchor (event-id window)
   "Reposition WINDOW so the message EVENT-ID sits at the top.
-Falls back to the end of the buffer when EVENT-ID is gone."
+Falls back to the end of the buffer when EVENT-ID is gone.
+Returns WINDOW when it anchored, nil when it fell back."
   (let ((pos (elneo-room--find-body-line event-id)))
     (if (and window pos)
         (progn
           (set-window-start window pos)
-          (set-window-point window pos))
-      (elneo-room--show-end window))))
+          (set-window-point window pos)
+          window)
+      (elneo-room--show-end window)
+      nil)))
 
 ;;; History responses
+
+(defun elneo-room--schedule-history-retry (refill)
+  "Arm the retry timer for a failed history request.
+REFILL non-nil retries a refill whose old page is still on screen;
+the timer keeps `elneo-room--refetching' set so the answer replaces
+the page.  Dropped if a newer request or a landing page moved the
+generation on; a stopped server clears the refill latch instead of
+leaving the kept page stuck."
+  (let ((buf (current-buffer))
+        (delay (min 30 (* 2 elneo-room--history-retries)))
+        (profile elneo-room--profile)
+        (generation elneo-room--history-generation))
+    (run-with-timer
+     delay nil
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (when (eql generation elneo-room--history-generation)
+             (if (not (elneo-server-live-p profile))
+                 (when (and refill elneo-room--refetching)
+                   (setq elneo-room--refetching nil)
+                   (message "Matrix [%s] history retry stopped: server not running — current page kept"
+                            profile))
+               (when (if refill
+                         (and elneo-room--backfilled
+                              elneo-room--refetching)
+                       (not elneo-room--backfilled))
+                 (elneo-room--backfill 50))))))))))
 
 (defun elneo-room--history-failed (event)
   "A failed history response, delivered by the requesting view's
@@ -6106,45 +6241,46 @@ bare `@req' ack (`@ok' false, `@error') — no room_id — so the
 registry lookup in `--on-history' could never find this buffer.
 A freshly (re)started daemon may reject history until its first
 sync has seeded the rooms; retry a few times while the buffer is
-still unfilled, so opening a room right after
-`elneo-server-start' still loads it.  An unfilled buffer shows the
-failure as a notice instead of just staying empty."
+still unfilled (or a refill is still in flight), so opening a room
+right after `elneo-server-start' still loads it.  An unfilled buffer
+shows the failure as a notice instead of just staying empty."
   (elneo--debug-log "Matrix [%s] history: %s" elneo-room--profile
                     (elneo-server--error-string event))
   ;; A jump the failing page served ends here.
   (setq elneo-room--loading-older nil)
   (elneo-room--jump-stop)
-  (if elneo-room--backfilled
-      ;; The page in flight was an older page; live content is on
-      ;; display, so only the echo area mentions the failure.
-      (message "Matrix [%s] history page failed: %s" elneo-room--profile
-               (elneo-server--error-string event))
+  (cond
+   ((and elneo-room--refetching elneo-room--backfilled)
+    ;; A refill failed: keep the old page on screen, as its docstring
+    ;; promises, and retry until the retry budget runs out.
+    (if (< elneo-room--history-retries elneo-room-history-retries-max)
+        (progn
+          (setq elneo-room--history-retries (1+ elneo-room--history-retries))
+          (elneo-room--schedule-history-retry t)
+          (message "Matrix [%s] history refetch failed: %s — retrying"
+                   elneo-room--profile (elneo-server--error-string event)))
+      (setq elneo-room--refetching nil)
+      (message "Matrix [%s] history refetch failed: %s — current page kept"
+               elneo-room--profile (elneo-server--error-string event))))
+   (elneo-room--backfilled
+    ;; The page in flight was an older page; live content is on
+    ;; display, so only the echo area mentions the failure.
+    (setq elneo-room--refetching nil)
+    (message "Matrix [%s] history page failed: %s" elneo-room--profile
+             (elneo-server--error-string event)))
+   (t
+    (setq elneo-room--refetching nil)
     (elneo-room--set-notice
      (format "History failed: %s — C-c C-r refetches"
              (elneo-server--error-string event)))
     (if (< elneo-room--history-retries elneo-room-history-retries-max)
         (progn
           (setq elneo-room--history-retries (1+ elneo-room--history-retries))
-          ;; Spaced to outlast a daemon's start-up: doubling from 2s,
-          ;; capped at 30s, and dropped on the floor once history has
-          ;; landed (the guard in the closure).
-          (let* ((buf (current-buffer))
-                 (delay (min 30 (* 2 elneo-room--history-retries)))
-                 (profile elneo-room--profile))
-            (run-with-timer
-             delay nil
-             (lambda ()
-               (when (buffer-live-p buf)
-                 (with-current-buffer buf
-                   (when (and (not elneo-room--backfilled)
-                              (< elneo-room--history-retries
-                                 elneo-room-history-retries-max)
-                              (elneo-server-live-p profile))
-                     (elneo-room--backfill 50))))))))
+          (elneo-room--schedule-history-retry nil))
       ;; The retries ran out: cancel the pending alert jump before a
       ;; later refill fires it as a point move.
       (setq elneo-room--pending-jump-event-id nil)
-      (message "Matrix: the room's history did not arrive — the message jump is cancelled; C-c C-r refetches"))))
+      (message "Matrix: the room's history did not arrive — the message jump is cancelled; C-c C-r refetches")))))
 
 (defun elneo-room--set-notice (text)
   "Show the failure notice TEXT in this room buffer.
@@ -6153,28 +6289,34 @@ notice on the spot; a filled one carries the notice to the next
 render (and the next successful page clears it).  nil clears."
   (setq elneo-room--notice text)
   (unless elneo-room--backfilled
+    (let ((draft (elneo-room--draft-text)))
+      (when (> (length draft) 0)
+        (setq elneo-room--pending-draft draft)))
+    (when (markerp elneo-room--input-beg)
+      (set-marker elneo-room--input-beg nil))
     (let ((inhibit-read-only t))
       (erase-buffer)
       (elneo-room--header (elneo-room-get elneo-room--profile elneo-room--room-id)))))
 
 (defun elneo-room-refetch ()
-  "Refetch the first page of history in this room.
+  "Refetch the first page of history in this room or thread view.
 The escape hatch for a fetch or render that failed: it clears the
-notice and repeats the backfill from a fresh state.  The failure
+notice and repeats the backfill from a fresh state.  In a thread
+view it refetches the thread's first page instead.  The current
+page stays on screen until the new one lands; a failed refetch
+keeps it there and reports the error in the echo area.  The failure
 notices (`--history-failed', the render error path) point here."
   (interactive)
-  (when elneo-room--thread-root
-    (user-error "A thread view refetches with its room buffer"))
   (unless (and elneo-room--profile (elneo-server-live-p elneo-room--profile))
     (user-error "Matrix server not running for profile: %s" elneo-room--profile))
   (elneo-room--begin-refill)
   (setq elneo-room--notice nil
-        elneo-room--backfilled nil
-        elneo-room--end-token nil
         elneo-room--history-retries 0)
-  (let ((inhibit-read-only t))
-    (erase-buffer))
-  (elneo-room--backfill 50))
+  (if elneo-room--thread-root
+      (progn
+        (require 'elneo-thread)
+        (elneo-thread--fetch-first-page))
+    (elneo-room--backfill 50)))
 
 (defun elneo-room--on-history (profile event)
   "Handle a successful updateRoomMessages page for PROFILE.
@@ -6189,7 +6331,6 @@ without room_id, routed to the requesting view by
       (let* ((entries (mapcar #'elneo-room--message-from-entry
                               (alist-get 'messages event)))
              (end (alist-get 'end event))
-             (first-page (not (buffer-local-value 'elneo-room--backfilled buffer)))
              ;; All frames: with a multi-display or eyebrowse setup the
              ;; room's window often lives on a frame that is not the
              ;; selected one when the response arrives.  A
@@ -6198,26 +6339,29 @@ without room_id, routed to the requesting view by
              ;; the buffer instead of the end (the entry cursor bug).
              (window (get-buffer-window buffer t)))
         (with-current-buffer buffer
-          (if first-page
-              (elneo-room--render-first-page entries end window)
+          (if (elneo-room--page-replace-p)
+              (progn
+                (setq elneo-room--refetching nil)
+                (elneo-room--render-first-page entries end window))
             (elneo-room--prepend-older-page entries end window)))))))
 
 (defun elneo-room--render-first-page (entries end window)
   "Full re-render: header, ENTRIES, then the input area.
-The reader's position is kept via event-id anchoring; the draft
-survives the re-render (used by the room-keys backfill too).  A
-cursor inside the draft is kept as well: spontaneous re-renders
-\(room keys arriving — common right after a fresh session's key
-imports) must not yank it out of mid-draft typing."
+The view is kept via event-id anchoring; the draft survives the
+re-render (used by the room-keys backfill too).  Point, the
+buffer's and every window's, goes back to where it was in its
+message or in the draft (`elneo-room--reader-places'): spontaneous
+re-renders (room keys arriving — common right after a fresh
+session's key imports) must not carry a reader off what they were
+reading, or yank a cursor out of mid-draft typing."
   (let* ((at-end (or (null window) (elneo-room--window-at-end-p window)))
          (anchor-id (unless at-end (elneo-room--first-visible-event-id window)))
          (live-draft (elneo-room--draft-text))
          (draft (if (> (length live-draft) 0)
                     live-draft
                   elneo-room--pending-draft))
-         (draft-offset (and elneo-room--backfilled
-                            (>= (point) (elneo-room--input-beg-pos))
-                            (- (point) (elneo-room--input-beg-pos)))))
+         (places (elneo-room--reader-places))
+         anchored-window)
     (when elneo-room--keys-timer
       (cancel-timer elneo-room--keys-timer)
       (setq elneo-room--keys-timer nil))
@@ -6226,11 +6370,24 @@ imports) must not yank it out of mid-draft typing."
     ;; must not leave the buffer half-erased: the previous content —
     ;; with the per-view state it was rendered from — is put back, the
     ;; error shows as a notice, and the next backfill redoes the render.
-    (let ((prev (when elneo-room--backfilled (buffer-string)))
+    (let ((prev-buffer (when elneo-room--backfilled (buffer-string)))
+          (prev-input-offset
+           (and elneo-room--backfilled
+                (elneo-room--input-area-p)
+                (- (marker-position elneo-room--input-beg) (point-min))))
+          (prev-append-offset
+           (and elneo-room--backfilled
+                (markerp elneo-room--append-point)
+                (eq (marker-buffer elneo-room--append-point) (current-buffer))
+                (marker-position elneo-room--append-point)
+                (- (marker-position elneo-room--append-point) (point-min))))
           (prev-backfilled elneo-room--backfilled)
           (prev-end-token elneo-room--end-token)
           (prev-last-event-id elneo-room--last-event-id)
-          (prev-history-retries elneo-room--history-retries))
+          (prev-history-retries elneo-room--history-retries)
+          (prev-seen elneo-room--seen)
+          (prev-reactions (and (hash-table-p elneo-room--reactions)
+                               (copy-hash-table elneo-room--reactions))))
       (condition-case err
           (progn
             (let ((inhibit-read-only t))
@@ -6252,27 +6409,33 @@ imports) must not yank it out of mid-draft typing."
             (elneo-room--reset-input-area draft)
             (if (or at-end (null anchor-id))
                 (elneo-room--show-end window)
-              (elneo-room--restore-anchor anchor-id window)))
+              (setq anchored-window
+                    (elneo-room--restore-anchor anchor-id window))))
         (error
          (let ((inhibit-read-only t))
            (erase-buffer)
-           (insert (or prev ""))
+           (insert (or prev-buffer ""))
            (setq elneo-room--backfilled prev-backfilled
                  elneo-room--end-token prev-end-token
                  elneo-room--last-event-id prev-last-event-id
                  elneo-room--history-retries prev-history-retries
+                 elneo-room--seen prev-seen
+                 elneo-room--reactions prev-reactions
                  elneo-room--pending-draft nil)
+           (when prev-input-offset
+             (setq elneo-room--input-beg
+                   (copy-marker (+ (point-min) prev-input-offset) nil))
+             (when prev-append-offset
+               (setq elneo-room--append-point
+                     (copy-marker (+ (point-min) prev-append-offset) t))))
            (elneo-room--set-notice
-            (format "History render failed: %s — C-c C-r refetches" err))
+            (format "History render failed: %s — C-c C-r refetches" err)))
+         (unless (elneo-room--input-area-p)
            (elneo-room--reset-input-area draft))
-         (message "Matrix [%s] history render failed: %s" elneo-room--profile err))))
-    ;; Return the cursor to where it was inside the draft.  Only for
-    ;; the selected window — there the window's point is the buffer's,
-    ;; and only a typing cursor is worth preserving.  A pending jump
-    ;; still wins; it runs after this.
-    (when (and draft-offset (eq window (selected-window)))
-      (goto-char (min (point-max)
-                      (+ (elneo-room--input-beg-pos) draft-offset))))
+         (message "Matrix [%s] history render failed: %s — C-c C-r refetches"
+                  elneo-room--profile err))))
+    ;; A pending jump still wins; it runs after this.
+    (elneo-room--restore-reader-places places anchored-window)
     ;; An alert-initiated jump into a fresh buffer: the first page and
     ;; end-token exist now, so run the pending jump — it paginates
     ;; further back through `elneo-room--jump-drive' when the target
@@ -8178,12 +8341,15 @@ The refill replaces the pages a jump was paging through, so the jump
 does not survive it: continuing would refetch the dropped pages and
 could move point long after the reader moved on.  A pending jump ends
 quietly, leaving the reader where the refill lands.  The generation
-bump makes every answer already in flight stale."
+bump makes every answer already in flight stale.  The current page
+stays on screen: `elneo-room--refetching' makes the next history
+answer render a fresh first page."
   (let ((jumping (or elneo-room--jump-target
                      elneo-room--pending-jump-event-id)))
     (elneo-room--jump-stop)
     (setq elneo-room--pending-jump-event-id nil
           elneo-room--loading-older nil
+          elneo-room--refetching t
           elneo-room--history-generation
           (1+ elneo-room--history-generation))
     (when jumping
@@ -8371,6 +8537,7 @@ Up to the cursor's position, or with ARG the newest event."
 Covers point at `point-min' (M-<) and `window-start' at `point-min'
 (mouse wheel up, which never moves point)."
   (when (and elneo-room--backfilled
+             (not elneo-room--refetching)
              elneo-room--end-token
              (not elneo-room--loading-older))
     (let ((window (selected-window)))
@@ -8394,6 +8561,12 @@ Covers point at `point-min' (M-<) and `window-start' at `point-min'
 NO-RATE-LIMIT skips the throttle — the reply-jump driver uses that;
 it is bounded by its page counter instead."
   (cond
+   (elneo-room--refetching
+    (if elneo-room--jump-target
+        (progn
+          (elneo-room--jump-stop)
+          (message "Matrix: search for the referenced message ended"))
+      (message "Matrix: history refresh in progress")))
    ((not elneo-room--end-token)
     (message "No older history available"))
    (elneo-room--loading-older)
@@ -8428,13 +8601,14 @@ it is bounded by its page counter instead."
 
 (defun elneo-room--refetch-debounced (buffer refill)
   "Arm BUFFER's keys-refetch debounce timer to run REFILL once.
-Armed only when BUFFER is live, already backfilled, and not
-already waiting on a previous keys burst.  The idle callback
-clears the pending flags before calling REFILL, so the next keys
-burst can arm again.  Returns the timer when a new one was armed,
-nil otherwise."
+Armed only when BUFFER is live, has a rendered page, is not already
+refetching, and is not already waiting on a previous keys burst.
+The idle callback clears the pending flags before calling REFILL, so
+the next keys burst can arm again.  Returns the timer when a new one
+was armed, nil otherwise."
   (when (and (buffer-live-p buffer)
              (buffer-local-value 'elneo-room--backfilled buffer)
+             (not (buffer-local-value 'elneo-room--refetching buffer))
              (null (buffer-local-value 'elneo-room--keys-timer buffer)))
     (with-current-buffer buffer
       (setq elneo-room--keys-timer
@@ -8444,7 +8618,6 @@ nil otherwise."
                                      (with-current-buffer buf
                                        (setq elneo-room--keys-timer nil)
                                        (elneo-room--begin-refill)
-                                       (setq elneo-room--backfilled nil)
                                        (funcall refill))))
                                  buffer)))))
 

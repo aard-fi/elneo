@@ -213,8 +213,9 @@
                   (mx-check "jump first: the stale jump page is dropped"
                             (list elneo-room--backfilled
                                   elneo-room--end-token
-                                  (buffer-string))
-                            (list nil nil ""))
+                                  (and (string-search "the parent"
+                                                      (buffer-string)) t))
+                            (list t "t0" nil))
                   (mx-quietly (funcall refill-cb "mxtest"
                                        (mx-page 95000 "tF")))
                   (mx-check "jump first: the refill still renders first"
@@ -225,6 +226,23 @@
                                   (and (string-search "the parent"
                                                       (buffer-string)) t))
                             (list t "tF" t nil)))))))
+
+        ;; --- a jump started during a refill is cancelled at once ---
+        (mx-room)
+        (setq said nil)
+        (with-current-buffer buf
+          (mx-quietly (elneo-room-refetch))
+          (let ((before-requests (length requests)))
+            (mx-quietly (elneo-room--jump-to-reply "$parent"))
+            (mx-check "a jump during a refill ends immediately"
+                      (list elneo-room--jump-target
+                            elneo-room--jump-origin
+                            (and (string-search
+                                  "search for the referenced message ended"
+                                  (or (car said) ""))
+                                 t)
+                            (- (length requests) before-requests))
+                      (list nil nil t 0))))
 
         ;; --- a stale failed ack after a refill is dropped too ---
         (mx-room)
@@ -245,8 +263,9 @@
                               elneo-room--notice
                               elneo-room--history-retries
                               timers
-                              (buffer-string))
-                        (list nil nil nil 0 nil "")))))
+                              (and (string-search "the reply"
+                                                  (buffer-string)) t))
+                        (list t "t0" nil 0 nil t)))))
 
         ;; --- daemon re-activation during a jump drops the stale answer ---
         (mx-room)
@@ -268,7 +287,7 @@
                             elneo-room--end-token
                             (and (string-search "the parent"
                                                 (buffer-string)) t))
-                      (list nil nil nil))))
+                      (list t nil nil))))
 
         ;; --- a thread refill during a reply jump drops the stale jump
         ;; page, whichever page lands first ---
@@ -353,6 +372,34 @@
                                                                   (buffer-string)) t))
                                         (list t "tokF" t nil)))))))))
               (when (buffer-live-p thread) (kill-buffer thread)))))
+
+        ;; --- a thread jump started during a refill is cancelled at once ---
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (let ((thread
+               (cl-letf (((symbol-function 'elneo-room-thread-messages) #'ignore)
+                         ((symbol-function 'pop-to-buffer) #'ignore))
+                 (elneo-thread-open "mxtest" "!r:mxtest.org" "$root"))))
+          (unwind-protect
+              (with-current-buffer thread
+                (mx-quietly
+                 (elneo-thread--on-history
+                  "mxtest"
+                  (mx-thread-page
+                   (list (append (mx-entry "$reply" 100000 "the reply")
+                                 (list (cons 'thread_root "$root"))))
+                   "tokT")))
+                (elneo-room--begin-refill)
+                (setq said nil)
+                (mx-quietly (elneo-room--jump-to-reply "$parent"))
+                (mx-check "a thread jump during a refill ends immediately"
+                          (list elneo-room--jump-target
+                                elneo-room--jump-origin
+                                (and (string-search
+                                      "search for the referenced message ended"
+                                      (or (car said) ""))
+                                     t))
+                          (list nil nil t)))
+            (kill-buffer thread)))
 
         ;; --- a thread view's failed page ends its search too ---
         (let ((thread

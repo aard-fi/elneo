@@ -443,6 +443,189 @@
                 (elneo-thread-open "mxtest" "!r:mxtest.org" "$fail")
                 (mx-check "a filled view does not re-fetch on re-open" calls 2)))))
 
+        ;; --- a failed thread refill keeps its page and retries ---
+        (progn
+          (clrhash elneo-thread--buffers)
+          (setq buf (mx-open root-entry))
+          (with-current-buffer buf
+            (elneo-thread--on-history
+             "mxtest"
+             (mx-page nil (list (mx-entry "$rF" "@b:mx.org"
+                                          "refill retry reply" 2 "$root"))
+                      "tokRF"))
+            (let ((fetches 0) fired (live t))
+              (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                         (lambda (&rest _) (setq fetches (1+ fetches))))
+                        ((symbol-function 'elneo-server-live-p)
+                         (lambda (_p) live))
+                        ((symbol-function 'run-with-timer)
+                         (lambda (_secs _rep fn &rest _)
+                           (setq fired fn) :timer)))
+                (elneo-room--begin-refill)
+                (elneo-thread--page-failed
+                 (list (cons '@ok nil) (cons '@error "boom")))
+                (mx-check "a failed thread refill keeps the page and arms a retry"
+                          (list elneo-room--backfilled
+                                elneo-room--refetching
+                                elneo-room--history-retries
+                                (and fired t)
+                                (mx-count-text "refill retry reply"))
+                          (list t t 1 t 1))
+                (funcall fired)
+                (mx-check "the thread refill retry re-fetches the first page"
+                          fetches 1)
+                (setq elneo-room--history-retries
+                      elneo-room-history-retries-max
+                      fired nil)
+                (elneo-thread--page-failed
+                 (list (cons '@ok nil) (cons '@error "boom")))
+                (mx-check "an exhausted thread refill clears the latch"
+                          (list fired
+                                elneo-room--refetching
+                                elneo-room--backfilled)
+                          (list nil nil t))
+                ;; A retry timer firing after the daemon died clears the
+                ;; latch instead of fetching into the void.
+                (setq elneo-room--refetching t
+                      elneo-room--history-retries 0
+                      live nil
+                      fired nil)
+                (elneo-thread--page-failed
+                 (list (cons '@ok nil) (cons '@error "boom")))
+                (let ((stop-msg nil))
+                  (cl-letf (((symbol-function 'message)
+                             (lambda (fmt &rest args)
+                               (setq stop-msg (apply #'format fmt args)))))
+                    (funcall fired))
+                  (mx-check "a down-daemon thread retry clears the latch"
+                            (list elneo-room--refetching
+                                  elneo-room--backfilled
+                                  fetches
+                                  (and (string-search "current page kept"
+                                                      (or stop-msg ""))
+                                       t))
+                            (list nil t 1 t)))))))
+
+        ;; --- C-c C-r in a thread refetches the thread's first page ---
+        (progn
+          (clrhash elneo-thread--buffers)
+          (setq buf (mx-open root-entry))
+          (with-current-buffer buf
+            (elneo-thread--on-history
+             "mxtest"
+             (mx-page nil (list (mx-entry "$rR" "@b:mx.org"
+                                          "refetch reply" 2 "$root"))
+                      "tokRR"))
+            (let ((fetches 0))
+              (cl-letf (((symbol-function 'elneo-server-live-p)
+                         (lambda (_p) t))
+                        ((symbol-function 'elneo-room-thread-messages)
+                         (lambda (&rest _) (setq fetches (1+ fetches)))))
+                (setq elneo-room--history-retries elneo-room-history-retries-max)
+                (elneo-room-refetch)
+                (mx-check "C-c C-r in a thread refetches its first page"
+                          (list fetches
+                                elneo-room--refetching
+                                elneo-room--backfilled
+                                elneo-room--history-retries)
+                          (list 1 t t 0))))))
+
+        ;; --- walking a thread refill retry chain clears the latch ---
+        (progn
+          (clrhash elneo-thread--buffers)
+          (setq buf (mx-open root-entry))
+          (with-current-buffer buf
+            (elneo-thread--on-history
+             "mxtest"
+             (mx-page nil (list (mx-entry "$rW" "@b:mx.org"
+                                          "chain walk reply" 2 "$root"))
+                      "tokW"))
+            (let ((fetches 0) callback timer delays
+                  (ack (list (cons '@req 1) (cons '@ok nil)
+                             (cons '@error "boom"))))
+              (cl-letf (((symbol-function 'elneo-room-thread-messages)
+                         (lambda (_p _room _root _limit _from cb)
+                           (setq fetches (1+ fetches)
+                                 callback cb)))
+                        ((symbol-function 'elneo-server-live-p)
+                         (lambda (_p) t))
+                        ((symbol-function 'run-with-timer)
+                         (lambda (secs _rep fn &rest _)
+                           (push secs delays)
+                           (setq timer fn) :timer)))
+                (setq elneo-room--refetching t
+                      elneo-room--history-retries 0)
+                (elneo-thread--page-failed ack)
+                (let ((rounds 0))
+                  (while (and timer (< rounds 10))
+                    (cl-incf rounds)
+                    (funcall timer)
+                    (setq timer nil)
+                    (funcall callback "mxtest" ack)))
+                (mx-check "thread refill retry: the chain clears the latch"
+                          (list (and timer t)
+                                elneo-room--history-retries
+                                fetches
+                                elneo-room--refetching
+                                elneo-room--backfilled)
+                          (list nil
+                                elneo-room-history-retries-max
+                                elneo-room-history-retries-max
+                                nil t))
+                (mx-check "thread refill retry: delays follow the room backoff"
+                          (list (car (last delays))
+                                (car delays)
+                                (length delays))
+                          (list 2
+                                (min 30 (* 2 elneo-room-history-retries-max))
+                                elneo-room-history-retries-max))))))
+
+        ;; --- a render error during a thread refill restores the old page ---
+        (progn
+          (clrhash elneo-thread--buffers)
+          (setq buf (mx-open root-entry))
+          (with-current-buffer buf
+            (elneo-thread--on-history
+             "mxtest"
+             (mx-page nil (list (mx-entry "$rB" "@b:mx.org"
+                                          "rollback reply" 2 "$root"))
+                      "tokRB"))
+            (setq elneo-room--refetching t)
+            (cl-letf (((symbol-function 'elneo-room--append-messages)
+                       (lambda (_entries) (error "render boom"))))
+              (elneo-thread--on-history
+               "mxtest"
+               (mx-page nil (list (mx-entry "$rN" "@b:mx.org"
+                                            "newer reply" 3 "$root"))
+                        "tokRN")))
+            (mx-check "a failed thread refill render keeps the old page"
+                      (list elneo-room--backfilled
+                            elneo-room--refetching
+                            elneo-room--end-token
+                            (mx-count-text "rollback reply")
+                            (mx-count-text "newer reply"))
+                      (list t nil "tokRB" 1 0))))
+
+        ;; --- a first thread render error leaves thread-specific text ---
+        (progn
+          (clrhash elneo-thread--buffers)
+          (setq buf (mx-open root-entry))
+          (with-current-buffer buf
+            (cl-letf (((symbol-function 'elneo-room--append-messages)
+                       (lambda (_entries) (error "render boom"))))
+              (elneo-thread--on-history
+               "mxtest"
+               (mx-page nil (list (mx-entry "$rN" "@b:mx.org"
+                                            "never shown" 2 "$root"))
+                        "tokRN")))
+            (mx-check "a failed first thread render leaves thread failure text"
+                      (list elneo-room--backfilled
+                            (mx-count-text "Loading thread")
+                            (mx-count-text "Thread history render failed")
+                            (and (elneo-room--input-area-p) t)
+                            elneo-room--end-token)
+                      (list nil 0 1 nil nil))))
+
         ;; --- keys/restart invalidation reaches thread views (round 3.1) ---
         (progn
           (let ((fetched 0))
@@ -500,7 +683,9 @@
                 ;; re-open re-fetches (no window in batch — nothing
                 ;; refetches here directly)
                 (elneo-room--invalidate-on-activate "mxtest")
-                (mx-check "restart resets the view's filled flag" elneo-room--backfilled nil)
+                (mx-check "restart marks the view's page for replacement"
+                          (list elneo-room--backfilled elneo-room--refetching)
+                          (list t t))
                 (mx-check "restart drops the pager token" elneo-room--end-token nil)
                 (mx-check "restart clears the pending media table"
                           (and (hash-table-p elneo-room--media-pending) t) t)
@@ -611,6 +796,8 @@
                          (lambda (_p _room _root _limit _from cb)
                            (setq fetches (1+ fetches)
                                  callback cb)))
+                        ((symbol-function 'elneo-server-live-p)
+                         (lambda (_p) t))
                         ((symbol-function 'run-with-timer)
                          (lambda (_secs _rep fn &rest _)
                            (setq fired fn) :timer)))
@@ -629,12 +816,14 @@
                 (funcall fired)
                 (mx-check "the armed timer re-runs the first-page fetch"
                           fetches 2)
-                ;; until the cap: two more failures are allowed
-                (funcall callback "mxtest" ack)
-                (funcall callback "mxtest" ack)
-                (mx-check "retries are capped at three"
-                          elneo-room--history-retries 3)
-                ;; the fourth failure schedules nothing
+                ;; until the configured cap
+                (while (< elneo-room--history-retries
+                          elneo-room-history-retries-max)
+                  (funcall callback "mxtest" ack))
+                (mx-check "retries are capped at the configured max"
+                          elneo-room--history-retries
+                          elneo-room-history-retries-max)
+                ;; the next failure schedules nothing
                 (setq fired nil)
                 (funcall callback "mxtest" ack)
                 (mx-check "the cap arms no further timer" fired nil)
