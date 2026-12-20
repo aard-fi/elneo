@@ -3,9 +3,11 @@
 ;; A message arriving while the room's window shows its end moves point
 ;; on a message into the draft under `elneo-room-point-on-new-message'
 ;; `draft', and leaves it, and the window, alone under `keep'.  Point in
-;; the draft stays put and the window scrolls under either value.
-;; Batch Emacs never redisplays, so whether a window shows the buffer's
-;; end is stated rather than computed.
+;; the draft stays put and the window scrolls under either value.  Under
+;; `keep' the same choice covers own sends, own echoes, full room
+;; re-renders, non-selected windows, and the read mark.  Batch
+;; Emacs never redisplays, so whether a window shows the buffer's end is
+;; stated rather than computed.
 ;;
 ;; Run: emacs -Q --batch -L lisp -l test/new-message-point-test.el
 
@@ -15,6 +17,8 @@
 (let ((pass 0) (fail 0)
       (n 0)
       (scrolls 0)
+      (calls 0)
+      (at-end t)
       buf)
   (defun mx-check (label got expected)
     (if (equal got expected)
@@ -31,8 +35,9 @@
                ((symbol-function 'elneo-room-receipts) #'ignore)
                ((symbol-function 'elneo-room-mark-read) #'ignore)
                ((symbol-function 'elneo-server-live-p) (lambda (_p) t))
+               ((symbol-function 'elneo-room--ensure-avatar) #'ignore)
                ((symbol-function 'elneo-room--window-at-end-p)
-                (lambda (_w) t)))
+                (lambda (_w) at-end)))
        ,@body))
 
   ;; A room of four messages shown in the selected window, its end in
@@ -40,7 +45,8 @@
   (defun mx-room ()
     (when (buffer-live-p buf) (kill-buffer buf))
     (delete-other-windows)
-    (setq buf (get-buffer-create "*mx-new-message-room*"))
+    (setq buf (get-buffer-create "*mx-new-message-room*")
+          at-end t)
     (with-current-buffer buf
       (elneo-room-mode)
       (setq elneo-room--profile "mxtest"
@@ -67,8 +73,10 @@
       (mx-with-stubs
        (cl-letf (((symbol-function 'elneo-room--show-end)
                   (lambda (&rest args)
-                    (cl-incf scrolls)
-                    (apply show-end args))))
+                    (cl-incf calls)
+                    (let ((moved (apply show-end args)))
+                      (when moved (cl-incf scrolls))
+                      moved))))
          (elneo-room--on-new-message
           (list :profile "mxtest" :room-id "!r:mxtest.org"
                 :event-id (format "$new%d" n) :sender "@b:mx.org"
@@ -92,28 +100,38 @@
         (mx-room)
         (mx-goto-in "$n3" 2)
         (setq scrolls 0)
-        (mx-arrive)
-        (mx-check "draft: point on a message moves to the draft's end"
-                  (mx-place) '(draft 5))
-        (mx-check "draft: the window scrolls" scrolls 1)
+        (let ((marks 0))
+          (cl-letf (((symbol-function 'elneo-room--maybe-mark-read)
+                     (lambda (&rest _) (cl-incf marks))))
+            (mx-arrive))
+          (mx-check "draft: point on a message moves to the draft's end"
+                    (mx-place) '(draft 5))
+          (mx-check "draft: the window scrolls" scrolls 1)
+          (mx-check "draft: an arrival that scrolls marks it read"
+                    marks 1))
 
         (let ((elneo-room-point-on-new-message 'keep))
           ;; --- `keep': point on a message stays, the window too ---
           (mx-room)
           (mx-goto-in "$n3" 2)
           (let ((first (with-current-buffer buf
-                         (car (elneo-room--block-bounds "$n1")))))
+                         (car (elneo-room--block-bounds "$n1"))))
+                (marks 0))
             (set-window-start (selected-window) first)
-            (setq scrolls 0)
-            (mx-arrive)
+            (setq scrolls 0 calls 0)
+            (cl-letf (((symbol-function 'elneo-room--maybe-mark-read)
+                       (lambda (&rest _) (cl-incf marks))))
+              (mx-arrive))
             (mx-check "keep: point stays in its message, at its offset"
                       (mx-place) '("$n3" 2))
             (mx-check "keep: the window does not scroll" scrolls 0)
             (mx-check "keep: the window still starts at the first message"
-                      (window-start) first))
+                      (window-start) first)
+            (mx-check "keep: a kept arrival leaves the read mark alone"
+                      marks 0))
           (with-current-buffer buf
             (mx-check "keep: the new message is appended"
-                      (and (elneo-room--find-event "$new2") t) t)
+                      (and (elneo-room--find-msg-block "$new2") t) t)
             (let ((last-command-event ?r))
               (call-interactively (key-binding "r")))
             (mx-check "keep: r after the arrival replies to the message"
@@ -129,7 +147,139 @@
           (mx-check "keep: point in the draft stays at its offset"
                     (mx-place) '(draft 2))
           (mx-check "keep: with point in the draft the window scrolls"
-                    scrolls 1)))
+                    scrolls 1)
+
+          ;; --- `keep': a second arrival after an unscrolled append ---
+          (mx-room)
+          (mx-goto-in "$n3" 2)
+          (setq scrolls 0 calls 0)
+          (mx-arrive)
+          (setq at-end nil scrolls 0 calls 0)
+          (mx-arrive)
+          (mx-check "keep: a second arrival off the end leaves point alone"
+                    (mx-place) '("$n3" 2))
+          (mx-check "keep: and does not call show-end"
+                    (list calls scrolls) '(0 0))
+
+          ;; --- `keep': two windows; the other window's point decides ---
+          (mx-room)
+          (mx-goto-in "$n3" 2)
+          (let* ((first-window (selected-window))
+                 (second-window (split-window)))
+            (unwind-protect
+                (progn
+                  (set-window-buffer second-window buf)
+                  (select-window first-window)
+                  (with-current-buffer buf
+                    (set-window-point second-window (point-max)))
+                  (let ((orig (symbol-function 'get-buffer-window)))
+                    (setq scrolls 0)
+                    (cl-letf (((symbol-function 'get-buffer-window)
+                               (lambda (buffer &optional all)
+                                 (if (eq buffer buf)
+                                     second-window
+                                   (funcall orig buffer all)))))
+                      (mx-arrive)))
+                  (mx-check "keep: a second window's scroll does not move point"
+                            (mx-place) '("$n3" 2))
+                  (mx-check "keep: the draft window keeps its draft offset"
+                            (with-current-buffer buf
+                              (- (window-point second-window)
+                                 (elneo-room--input-beg-pos)))
+                            5))
+              (delete-window second-window)))
+
+          ;; --- `keep': an own echo re-render keeps the cursor in its block ---
+          (mx-room)
+          (mx-goto-in "$n3" 2)
+          (mx-with-stubs
+           (elneo-room--apply-new-message
+            buf (list :event-id "$n3" :sender-avatar "mxc://mxtest/avatar")))
+          (mx-check "keep: an own-echo re-render keeps point in its block"
+                    (mx-place) '("$n3" 2))
+
+          ;; --- `keep': a full re-render with the end in view ---
+          (mx-room)
+          (mx-goto-in "$n3" 2)
+          (let ((first (with-current-buffer buf
+                         (car (elneo-room--block-bounds "$n1")))))
+            (set-window-start (selected-window) first)
+            (setq scrolls 0)
+            (let ((show-end (symbol-function 'elneo-room--show-end)))
+              (cl-letf (((symbol-function 'elneo-room--show-end)
+                         (lambda (&rest args)
+                           (let ((moved (apply show-end args)))
+                             (when moved (cl-incf scrolls))
+                             moved))))
+                (with-current-buffer buf
+                  (mx-with-stubs (elneo-room-toggle-trust-marks)))))
+            (mx-check "keep: a full re-render keeps point in its message"
+                      (mx-place) '("$n3" 2))
+            (mx-check "keep: a full re-render does not scroll the window"
+                      scrolls 0)
+            (mx-check "keep: a full re-render keeps the window start"
+                      (window-start) first))
+
+          ;; --- `keep': an own send still follows to the end ---
+          (mx-room)
+          (mx-goto-in "$n3" 2)
+          (let ((first (with-current-buffer buf
+                         (car (elneo-room--block-bounds "$n1"))))
+                (scrolls 0))
+            (set-window-start (selected-window) first)
+            (let ((show-end (symbol-function 'elneo-room--show-end)))
+              (mx-with-stubs
+               (cl-letf (((symbol-function 'elneo-room--show-end)
+                          (lambda (&rest args)
+                            (let ((moved (apply show-end args)))
+                              (when moved (cl-incf scrolls))
+                              moved)))
+                         ((symbol-function 'elneo-send-message)
+                          (lambda (&rest _) 1))
+                         ((symbol-function 'read-string)
+                          (lambda (&rest _) "follow me")))
+                 (with-current-buffer buf
+                   (elneo-room-send)))))
+            (mx-check "keep: an own send moves point to the draft's end"
+                      (mx-place) '(draft 5))
+            (mx-check "keep: an own send scrolls the window to the new message"
+                      (list scrolls (equal (window-start) first))
+                      '(1 nil)))
+
+          ;; --- `keep': a non-selected window at the end in the draft ---
+          (mx-room)
+          (let* ((room-window (selected-window))
+                 (other-window (split-window)))
+            (unwind-protect
+                (progn
+                  (set-window-buffer other-window
+                                     (get-buffer-create "*mx-other*"))
+                  (select-window other-window)
+                  (with-current-buffer buf
+                    (goto-char (+ (elneo-room--input-beg-pos) 2))
+                    (set-window-point room-window (point))
+                    (set-window-start room-window (point-min)))
+                  (setq at-end t scrolls 0)
+                  (let ((show-end (symbol-function 'elneo-room--show-end)))
+                    (with-current-buffer buf
+                      (mx-with-stubs
+                       (cl-letf (((symbol-function 'elneo-room--show-end)
+                                  (lambda (&rest args)
+                                    (let ((moved (apply show-end args)))
+                                      (when moved (cl-incf scrolls))
+                                      moved))))
+                         (elneo-room-toggle-trust-marks)))))
+                  (mx-check "keep: a non-selected draft window keeps its draft point"
+                            (with-current-buffer buf
+                              (elneo-room--place-at (window-point room-window)))
+                            '(draft . 2))
+                  (mx-check "keep: a non-selected draft window does not skip the scroll"
+                            scrolls 1)
+                  (mx-check "keep: a non-selected draft window leaves the top"
+                            (with-current-buffer buf
+                              (> (window-start room-window) (point-min)))
+                            t))
+              (delete-window other-window)))))
     (when (buffer-live-p buf)
       (kill-buffer buf)))
 
