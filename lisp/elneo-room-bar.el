@@ -709,9 +709,7 @@ shape after the next non-scrolling command in FRAME."
 Repeats are ignored: every shape change re-displays the bar
 windows, and selection events arrive more than once per switch."
   (when (buffer-live-p elneo-room-bar--buffer)
-    (unless (eq shape
-                (with-current-buffer elneo-room-bar--buffer
-                  elneo-room-bar--state))
+    (unless (eq shape (elneo-room-bar--state-symbol))
       ;; Automatic re-shapes must not talk over whatever the command
       ;; the user actually ran has to say.
       (let ((inhibit-message t))
