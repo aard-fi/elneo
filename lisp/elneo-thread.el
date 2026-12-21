@@ -307,7 +307,8 @@ state, as the room's renderer does."
          (prev-seen elneo-room--seen)
          (prev-reactions (and (hash-table-p elneo-room--reactions)
                               (copy-hash-table elneo-room--reactions)))
-         (prev-root-entry elneo-thread--root-entry))
+         (prev-root-entry elneo-thread--root-entry)
+         (elneo-room--structural-change t))
     (condition-case err
         (progn
           (let ((inhibit-read-only t))

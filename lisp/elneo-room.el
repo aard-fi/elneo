@@ -993,13 +993,68 @@ Live messages are inserted there; it advances past inserted text.")
 (defvar-local elneo-room--input-beg nil
   "Buffer-local: marker at the start of the writable draft area.")
 
+(defcustom elneo-room-scroll-draft-into-view t
+  "Whether typing in the draft scrolls the window with the cursor.
+Non-nil (the default) lets redisplay scroll to keep the draft's
+cursor line fully visible as a long message wraps or grows past the
+window's bottom.  nil leaves the view where it is while typing —
+useful when a screen reader should not have the view move under it.
+Scrolling commands never reveal the draft cursor either way."
+  :type 'boolean
+  :group 'elneo-room)
+
+(defvar-local elneo-room--draft-edited nil
+  "Buffer-local: non-nil after a command edited the draft.
+Set by `after-change-functions' and cleared before the next command,
+so redisplay reveals the draft cursor after typing but not after a
+scroll.")
+
+(defvar elneo-room--structural-change nil
+  "Dynamically non-nil while elneo itself changes room text.
+Commands that bind `inhibit-read-only' for user edits (undo,
+yank-pop) still count for draft cursor reveal; structural renders
+bind this variable around their edits instead.")
+
+(defun elneo-room--clear-draft-edit ()
+  "Forget the previous command's draft edit."
+  (setq elneo-room--draft-edited nil))
+
+(defun elneo-room--note-draft-change (beg _end _len)
+  "Remember that the current command edited the draft.
+BEG is the start of the change; draft edits begin at or after the
+draft marker.  Structural renders bind `elneo-room--structural-change'
+around their edits and do not count."
+  (when (and (not elneo-room--structural-change)
+             (elneo-room--input-area-p)
+             (>= beg (elneo-room--input-beg-pos)))
+    (setq elneo-room--draft-edited t)))
+
+(defun elneo-room--scrolling-command-p ()
+  "Non-nil when `this-command' scrolls the view."
+  (or (memq this-command
+            '(mwheel-scroll touch-screen-scroll elneo-room--touch-scroll
+              scroll-up scroll-down scroll-up-command scroll-down-command
+              scroll-other-window scroll-other-window-down
+              mouse-drag-vertical-line
+              pixel-scroll-precision-scroll-up-page
+              pixel-scroll-precision-scroll-down-page))
+      (and (symbolp this-command)
+           (get this-command 'scroll-command))))
+
 (defun elneo-room--scroll-to-reveal-cursor-p (window)
   "Return non-nil when redisplay should reveal WINDOW's cursor line.
-Installed buffer-locally as `make-cursor-line-fully-visible'.  Nil at
-`point-max' keeps the draft's partly visible last line from snapping
-the view back after a scroll (Emacs bug#82015)."
+Installed buffer-locally as `make-cursor-line-fully-visible'.  In
+history it returns non-nil as usual.  In the draft it returns non-nil
+only after the current command edited the draft and
+`elneo-room-scroll-draft-into-view' is non-nil, and never during a
+scrolling command, so the draft's cursor line stays out of the way
+when the user scrolls (Emacs bug#82015)."
   (with-current-buffer (window-buffer window)
-    (< (window-point window) (point-max))))
+    (if (< (window-point window) (elneo-room--input-beg-pos))
+        t
+      (and elneo-room-scroll-draft-into-view
+           elneo-room--draft-edited
+           (not (elneo-room--scrolling-command-p))))))
 
 (defvar-local elneo-room--pull-state nil
   "Active room-bar pull gesture: (TOOL . STATE) or nil.
@@ -1052,6 +1107,7 @@ limit and continues for `elneo-room-pull-reveal-threshold' pixels
 reveals the room bar and consumes the rest of the gesture; every
 other gesture scrolls normally with `touch-screen-scroll'."
   (interactive "e")
+  (setq elneo-room--draft-edited nil)
   (let* ((window (nth 1 event))
          (dx (nth 2 event))
          (dy (nth 3 event))
@@ -1100,9 +1156,12 @@ them the same way (tags into the draft, nothing sent until RET)."
   ;; continuation lines indented to the body column, matching the hard
   ;; newlines inside messages (laid by `elneo-room--append-messages').
   (setq-local word-wrap t)
-  ;; Don't recenter on the draft's partly visible last line.
+  ;; Don't recenter on the draft's partly visible last line; reveal it
+  ;; while typing unless the reader opted out.
   (setq-local make-cursor-line-fully-visible
               #'elneo-room--scroll-to-reveal-cursor-p)
+  (add-hook 'pre-command-hook #'elneo-room--clear-draft-edit nil t)
+  (add-hook 'after-change-functions #'elneo-room--note-draft-change nil t)
   (add-hook 'post-command-hook #'elneo-room--post-command nil t)
   (add-hook 'kill-buffer-hook #'elneo-room--draft-kill-save nil t)
   ;; Spell-checking other people's messages is noise: opt out of plain
@@ -3785,7 +3844,8 @@ See `elneo-room-separator-hints'."
              (markerp elneo-room--input-beg)
              (marker-buffer elneo-room--input-beg)
              (> (elneo-room--input-beg-pos) (point-min)))
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (elneo-room--structural-change t))
       (save-excursion
         (goto-char (elneo-room--input-beg-pos))
         (goto-char (line-beginning-position 0))
@@ -3820,6 +3880,7 @@ value set in your init is replaced for this session only."
 (Re)creates the `elneo-room--append-point' and
 `elneo-room--input-beg' markers after a full re-render."
   (let* ((inhibit-read-only t)
+         (elneo-room--structural-change t)
          (sep (concat (elneo-room--separator-text) "\n")))
     (goto-char (point-max))
     (insert "\n" (propertize sep 'face 'elneo-room-input-separator))
@@ -4446,7 +4507,8 @@ what already went."
                          (mapcar #'expand-file-name
                                  (elneo-room--tag-paths body))))))
         (elneo-room--dispatch-input body scale))
-      (let ((inhibit-read-only t))
+      (let ((inhibit-read-only t)
+            (elneo-room--structural-change t))
         (delete-region (elneo-room--input-beg-pos) (point-max)))
       ;; The sent text is gone; drop the persisted draft too.
       (elneo-room--draft-maybe-save))))
@@ -5563,7 +5625,8 @@ Text typed since the send stays, below the restored body."
   (let ((had-text (> (length (string-trim (elneo-room--draft-text))) 0)))
     (save-excursion
       (goto-char (elneo-room--input-beg-pos))
-      (let ((inhibit-read-only t))
+      (let ((inhibit-read-only t)
+            (elneo-room--structural-change t))
         (insert body)
         (when had-text
           (insert "\n"))))))
@@ -6325,7 +6388,8 @@ render (and the next successful page clears it).  nil clears."
         (setq elneo-room--pending-draft draft)))
     (when (markerp elneo-room--input-beg)
       (set-marker elneo-room--input-beg nil))
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (elneo-room--structural-change t))
       (erase-buffer)
       (elneo-room--header (elneo-room-get elneo-room--profile elneo-room--room-id)))))
 
@@ -6402,7 +6466,8 @@ reading, or yank a cursor out of mid-draft typing."
                      (and (not keep-message)
                           (elneo-room--window-at-end-p window))))
          (anchor-id (unless at-end (elneo-room--first-visible-event-id window)))
-         anchored-window)
+         anchored-window
+         (elneo-room--structural-change t))
     (when elneo-room--keys-timer
       (cancel-timer elneo-room--keys-timer)
       (setq elneo-room--keys-timer nil))
@@ -6517,7 +6582,8 @@ keeps the view and point where they were (auto-load, reply jumps),
                     (cons win (copy-marker (window-point win) t)))
                   (get-buffer-window-list nil nil t)))
          (markers (delq nil (append (mapcar #'cdr window-points)
-                                    (list start-marker point-marker)))))
+                                    (list start-marker point-marker))))
+         (elneo-room--structural-change t))
     ;; The markers are consumed as the page lands.  A render error mid
     ;; page leaves them set: free them there, or the auto-load's retry
     ;; accumulates one per showing window per fetch.  (The restore
