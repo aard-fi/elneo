@@ -44,9 +44,26 @@
 
 (defcustom elneo-server-logfile nil
   "Log file path for elneo-server.
-If nil, logs to stderr."
-  :type '(choice (const :tag "stderr" nil)
+If nil, use `elneo-server-PROFILE.log' in `user-emacs-directory'."
+  :type '(choice (const :tag "Default path" nil)
                  (file :tag "Log file"))
+  :group 'elneo)
+
+(defcustom elneo-server-log-rotate t
+  "Whether to rotate elneo-server logs on start.
+Non-nil moves the previous log aside before spawning the daemon and
+prunes old rotated logs according to `elneo-server-log-keep'.  nil
+leaves the log in place and appends across starts."
+  :type 'boolean
+  :group 'elneo)
+
+(defcustom elneo-server-log-keep 3
+  "Number of rotated elneo-server logs to keep per profile.
+On start the previous log is moved aside with a timestamp suffix;
+older rotated logs beyond this count are deleted.  nil keeps all
+rotated logs indefinitely; 0 deletes the previous log on each start."
+  :type '(choice (const :tag "Keep all" nil)
+                 (integer :tag "Rotated logs to keep"))
   :group 'elneo)
 
 (defcustom elneo-default-profile "default"
@@ -641,6 +658,77 @@ corrupt the framed event stream."
       (expand-file-name (format "elneo-server-%s.log" profile)
                         user-emacs-directory)))
 
+(defun elneo-server--rotated-log-key (logfile file)
+  "Sort key for FILE, a rotated backup of LOGFILE.
+TIMESTAMP sorts chronologically; a collision SUFFIX sorts as a
+number, so `-100' is newer than `-99'."
+  (let ((tail (substring (file-name-nondirectory file)
+                         (length (concat (file-name-nondirectory logfile)
+                                         ".")))))
+    (if (string-match
+         "\\`\\([0-9]\\{8\\}-[0-9]\\{6\\}\\)\\(?:-\\([0-9]+\\)\\)?\\'"
+         tail)
+        (cons (match-string 1 tail)
+              (if (match-string 2 tail)
+                  (string-to-number (match-string 2 tail))
+                0))
+      (cons tail 0))))
+
+(defun elneo-server--rotated-logs (logfile)
+  "Return LOGFILE's rotated backups, oldest first."
+  (let ((dir (file-name-directory logfile))
+        (base (file-name-nondirectory logfile)))
+    (when (file-directory-p dir)
+      (sort (directory-files
+             dir t
+             (concat "\\`" (regexp-quote base)
+                     "\\.[0-9]\\{8\\}-[0-9]\\{6\\}"
+                     "\\(?:-[0-9]+\\)?\\'"))
+            (lambda (a b)
+              (let ((ka (elneo-server--rotated-log-key logfile a))
+                    (kb (elneo-server--rotated-log-key logfile b)))
+                (or (string< (car ka) (car kb))
+                    (and (string= (car ka) (car kb))
+                         (< (cdr ka) (cdr kb))))))))))
+
+(defun elneo-server--rotate-log (profile)
+  "Move PROFILE's current daemon log aside before a new start.
+Does nothing while PROFILE's daemon is live.  The moved log gets a
+timestamp suffix; `elneo-server-log-keep' bounds how many rotated
+logs are kept."
+  (when (and elneo-server-log-rotate
+             (not (elneo-server-live-p profile)))
+    (let ((logfile (elneo-server--logfile-for profile))
+          (keep elneo-server-log-keep))
+      (when (file-exists-p logfile)
+        (if (and (integerp keep) (<= keep 0))
+            (delete-file logfile)
+          (let* ((stamp (format-time-string "%Y%m%d-%H%M%S"))
+                 (base-target (concat logfile "." stamp))
+                 (prefix (concat (file-name-nondirectory logfile) "." stamp))
+                 (existing (directory-files
+                            (file-name-directory logfile) nil
+                            (concat "\\`" (regexp-quote prefix)
+                                    "\\(?:-[0-9]+\\)?\\'")))
+                 (suffix-re (concat "\\`" (regexp-quote prefix)
+                                    "-\\([0-9]+\\)\\'"))
+                 (max-suffix 0))
+            (dolist (name existing)
+              (when (string-match suffix-re name)
+                (setq max-suffix
+                      (max max-suffix
+                           (string-to-number (match-string 1 name))))))
+            (let ((target (if existing
+                              (format "%s-%02d" base-target (1+ max-suffix))
+                            base-target)))
+              (rename-file logfile target t)))))
+      (when (integerp keep)
+        (let ((logs (elneo-server--rotated-logs logfile))
+              (limit (max keep 0)))
+          (when (> (length logs) limit)
+            (dolist (old (cl-subseq logs 0 (- (length logs) limit)))
+              (ignore-errors (delete-file old)))))))))
+
 (defun elneo-server-start (profile)
   "Start elneo-server daemon for PROFILE."
   (interactive (list (read-string "Profile name: " elneo-default-profile)))
@@ -663,6 +751,11 @@ corrupt the framed event stream."
 
     (with-current-buffer buffer
       (setq buffer-read-only nil))
+
+    (condition-case err
+        (elneo-server--rotate-log profile)
+      (error (message "Matrix [%s] log rotation failed: %s"
+                      profile (error-message-string err))))
 
     (message "Matrix [%s] starting server: %s %s"
              profile command (mapconcat #'identity args " "))
