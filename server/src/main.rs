@@ -69,7 +69,7 @@ struct Args {
     profile: String,
 
     /// Verbosity level (0-5)
-    #[arg(short, long, default_value = "3")]
+    #[arg(short, long, default_value = "2")]
     verbosity: u8,
 
     /// Log file path

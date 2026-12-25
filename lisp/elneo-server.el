@@ -36,7 +36,7 @@
   :type 'string
   :group 'elneo)
 
-(defcustom elneo-server-verbosity 3
+(defcustom elneo-server-verbosity 2
   "Verbosity level for elneo-server (0-5).
 0 = error, 1 = warn, 2 = info, 3 = debug, 4+ = trace"
   :type 'integer
